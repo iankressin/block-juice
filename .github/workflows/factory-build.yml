@@ -525,8 +525,9 @@ jobs:
       # bj checks against the reference the model shipped, and the model could rewrite the work job's check of
       # it, so the check runs here: the default branch's glue reads the scope comment again and compares it with
       # the files the patch ships, as data. A difference is a mismatch whatever the work job said, and a check
-      # that cannot run leaves the answer unproven. uv brings the PyYAML that orchestration/uv.lock pins and reads
-      # no project, config or .python-version file from the checkout, which holds the model's files now.
+      # that cannot run leaves the answer unproven. uv brings the PyYAML that orchestration/uv.lock pins. It runs
+      # from a folder holding only copies of the two files, since it looks for a .venv, a .python-version or a
+      # config in its folder and above, and the checkout holds the model's files now.
       - name: Check the shipped reference against the scope
         id: reference
         if: needs.work.result == 'success'
@@ -537,7 +538,12 @@ jobs:
         run: |
           gh api --paginate --slurp "repos/$GH_REPO/issues/$ISSUE/comments" > "$RUNNER_TEMP/comments.json"
           err="$RUNNER_TEMP/reference.err"
-          glue() { uv run --no-project --no-config --python "$PYTHON_VERSION" --with 'pyyaml==6.0.3' python -I "$GLUE/factory.py" "$@"; }
+          shipped="$RUNNER_TEMP/shipped"
+          mkdir -p "$shipped/answers/$SLUG"
+          for name in question.yaml reference.csv; do
+            if [ -f "answers/$SLUG/$name" ]; then cp "answers/$SLUG/$name" "$shipped/answers/$SLUG/"; fi
+          done
+          glue() { (cd "$shipped" && uv run --no-project --no-config --python "$PYTHON_VERSION" --with 'pyyaml==6.0.3' python -I "$GLUE/factory.py" "$@"); }
           if ! glue extract "$RUNNER_TEMP/comments.json" "$BOT" "$RUNNER_TEMP/scope" > /dev/null 2> "$err" \
             || ! differs=$(glue reference-check "$RUNNER_TEMP/scope" "answers/$SLUG" 2> "$err"); then
             printf 'status=failed\nkind=not_run\ndetail=the reference check could not run: %s\n' "$(grep -v '^ *$' "$err" | tail -n 1 | cut -c 1-400)" | tee -a "$GITHUB_OUTPUT"

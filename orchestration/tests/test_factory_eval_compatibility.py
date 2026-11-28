@@ -273,6 +273,7 @@ PINNED = f"run --no-project --no-config --python {WORKFLOW['env']['PYTHON_VERSIO
 FAKE_PUBLISH_UV = """\
 #!/bin/sh
 echo "$*" >> "$UV_LOG"
+pwd >> "$UV_LOG.cwd"
 case "$*" in
   "{pinned}"*) shift 9; exec {python} -I "$@" ;;
 esac
@@ -347,6 +348,24 @@ def test_publish_finds_a_reference_the_model_changed_whatever_the_work_job_said(
     uv_calls = (tmp_path / "uv.log").read_text().splitlines()
     assert [call.split()[10] for call in uv_calls] == ["extract", "reference-check"]
     assert all(call.startswith(PINNED) for call in uv_calls)
+
+
+def test_publish_runs_uv_where_no_file_of_the_model_can_steer_it(tmp_path):
+    ship(tmp_path)
+    # uv finds a .venv, a .python-version or a uv.toml in its folder or above it; the patch could add any.
+    for planted in (".venv/bin/python", ".python-version", "uv.toml"):
+        (tmp_path / planted).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / planted).write_text("planted\n")
+    env, context = publish_run(tmp_path, {"status": "passed", "kind": "passed", "detail": "0 mismatches over tolerance"})
+    assert run_publish_step("reference", env, context, tmp_path) == {}
+    folders = {Path(line) for line in (tmp_path / "uv.log.cwd").read_text().splitlines()}
+    assert len(folders) == 1
+    folder = folders.pop().resolve()
+    # On a runner $RUNNER_TEMP is outside the checkout; here it sits inside, so the folder must be one of its own.
+    runner_temp = Path(env["RUNNER_TEMP"]).resolve()
+    assert folder.is_relative_to(runner_temp) and folder != runner_temp
+    assert sorted(str(path.relative_to(folder)) for path in folder.rglob("*") if path.is_file()) == [
+        "answers/sample/question.yaml", "answers/sample/reference.csv"]
 
 
 def test_publish_sets_up_uv_without_a_cache():
