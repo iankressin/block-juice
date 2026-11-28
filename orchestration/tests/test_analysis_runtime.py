@@ -359,3 +359,14 @@ def test_a_seed_edit_changes_the_answers_file_hashes():
     first, second = authored_files([model, seed("aaa")]), authored_files([model, seed("bbb")])
     assert (first["seeds/labels.csv"], second["seeds/labels.csv"]) == ("aaa", "bbb")
     assert first["models/m.sql"] == second["models/m.sql"] == hashlib.sha256(b"select 1").hexdigest()
+
+
+def test_only_a_node_with_a_file_and_its_code_gets_a_file_hash():
+    from pipeline.analysis.provenance import authored_files
+
+    model = {"resource_type": "model", "original_file_path": "models/m.sql", "raw_code": "select 1"}
+    # A source missing from the manifest comes as None, a source's yml has no raw_code, and an
+    # ephemeral node can lack a file path.
+    skipped = [None, {}, {"resource_type": "model", "raw_code": "select 2"},
+               {"resource_type": "source", "original_file_path": "models/staging/_sources.yml"}]
+    assert authored_files([*skipped, model]) == {"models/m.sql": hashlib.sha256(b"select 1").hexdigest()}
