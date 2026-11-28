@@ -225,9 +225,27 @@ def test_input_filters_lowercase_hex_and_keep_other_values(tmp_path):
     }}
 
 
-def test_input_filters_refuse_a_value_sql_would_misread(tmp_path):
-    with pytest.raises(BadInput, match="inputs.fills.filter.wallets.*it's"):
-        input_filters(write_fills(tmp_path, INPUTS.replace("0x28C6c06298d514Db089934071355E5743bf21d60", "it's")))
+@pytest.mark.parametrize(("written", "value"), [('"it\'s"', "it's"), ("'a\\b'", "a\\b")])
+def test_loading_refuses_a_filter_value_sql_would_misread(tmp_path, written, value):
+    with pytest.raises(BadInput, match=re.escape(f"answers/fills/question.yaml: 'inputs[0].filter.coins' holds {value!r}")):
+        write_fills(tmp_path, INPUTS.replace('"PURR/USDC"', written))
+
+
+@pytest.mark.parametrize(("written", "value"), [
+    ('"0x28C6c06298d514Db089934071355E5743bf21d60 "', "0x28C6c06298d514Db089934071355E5743bf21d60 "),
+    ('" 0xabc"', " 0xabc"),
+    ('"0xab cd"', "0xab cd"),
+    ('"0xabc\\n"', "0xabc\n"),
+])
+def test_loading_refuses_whitespace_in_a_hex_value(tmp_path, written, value):
+    with pytest.raises(BadInput, match=re.escape(f"answers/fills/question.yaml: 'inputs[0].filter.wallets' holds {value!r}")):
+        write_fills(tmp_path, INPUTS.replace('"0x28C6c06298d514Db089934071355E5743bf21d60"', written))
+
+
+def test_a_named_filter_on_an_input_with_no_source_is_checked_too(tmp_path):
+    text = "question: q\ninputs:\n  - name: holders\n    mart: latest_balances\n    filter: {wallets: [\"0xabc \"]}\n"
+    with pytest.raises(BadInput, match=re.escape("'inputs[0].filter.wallets' holds '0xabc '")):
+        write_fills(tmp_path, text)
 
 
 @pytest.mark.parametrize("filter_text", ['{wallets: "0xAbC"}', "{wallets: [0xAbC]}", '["0xabc"]'])
@@ -243,9 +261,16 @@ def test_an_input_name_must_be_a_non_empty_string(tmp_path, name):
         write_fills(tmp_path, f"question: q\ninputs:\n  - name: {name}\n    mart: latest_balances\n")
 
 
-def test_input_filters_refuse_two_inputs_with_one_name(tmp_path):
-    with pytest.raises(BadInput, match="two inputs named fills"):
-        input_filters(write_fills(tmp_path, INPUTS.replace("name: metadata", "name: fills\n    filter: {wallets: []}")))
+def test_loading_refuses_two_filtered_inputs_with_one_name(tmp_path):
+    text = INPUTS.replace("name: metadata", "name: fills\n    filter: {wallets: []}")
+    with pytest.raises(BadInput, match=re.escape(
+            "answers/fills/question.yaml: 'inputs[1].name' is 'fills', which 'inputs[0]' also has; two inputs with a filter need two names")):
+        write_fills(tmp_path, text)
+
+
+def test_two_inputs_may_share_a_name_when_one_has_no_filter(tmp_path):
+    question = write_fills(tmp_path, INPUTS.replace("name: metadata", "name: fills"))
+    assert list(input_filters(question)) == ["fills"]
 
 
 def test_allow_narrowed_must_be_boolean(tmp_path):
