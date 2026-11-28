@@ -103,9 +103,9 @@ def test_factory_detects_the_checked_out_cli_and_uses_its_eval_directory(tmp_pat
     run_script(detect["run"], env, tmp_path)
     layout = dict(line.split("=", 1) for line in Path(env["GITHUB_OUTPUT"]).read_text().splitlines())
     expected = "answers/sample" if legacy else "answers/sample/eval"
-    assert layout == {"answer_dir": expected, "check_eval": "false" if legacy else "true"}
+    assert layout == {"answer_dir": expected}
 
-    env.update(ANSWER_DIR=layout["answer_dir"], CHECK_EVAL=layout["check_eval"])
+    env.update(ANSWER_DIR=layout["answer_dir"])
     Path(env["GITHUB_OUTPUT"]).write_text("")
     prompt = next(step for step in STEPS if step.get("id") == "prompt")
     run_script(prompt["run"], env, tmp_path)
@@ -130,18 +130,21 @@ esac
 echo "fake uv: no tool $tool" >&2
 exit 1
 """
-# bj answer --eval as it can end: a fresh answer whose reference_match passed, or an error before any answer.
+# bj answer --eval as it can end: a fresh answer whose reference_match passed, published as bj publishes it, or
+# an error before any answer.
 FAKE_BJ = """\
-import json, os, sys
+import json, os, sys, tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from pipeline.answer_artifacts import publish
 if os.environ["FAKE_BJ"] == "error":
     print("bj: error: the analysis by_pool returns no column swaps", file=sys.stderr)
     sys.exit(2)
 folder = Path("answers") / sys.argv[2] / "eval"
-folder.mkdir(parents=True, exist_ok=True)
+prepared = Path(tempfile.mkdtemp())
 check = {"name": "reference_match", "status": "passed", "detail": "0 mismatches over tolerance"}
-(folder / "answer.json").write_text(json.dumps({"answered_at": datetime.now(timezone.utc).isoformat(), "checks": [check]}))
+(prepared / "answer.json").write_text(json.dumps({"answered_at": datetime.now(timezone.utc).isoformat(), "checks": [check]}))
+publish(folder, prepared)
 """
 BOT = "blockjuice-factory[bot]"
 SCOPE = """\
@@ -191,6 +194,7 @@ def build_run(tmp_path, bj):
     env = {
         **os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp_path / "runner"),
         "GH_REPO": "owner/repo", "ISSUE": "12", "BOT": BOT, "FAKE_COMMENTS": str(comments), "FAKE_BJ": bj,
+        "PYTHONPATH": str(REPO / "orchestration"),
     }
     outputs = {"glue": {"dir": str(REPO / ".github/factory")}}
     run_step("scope", env, outputs, tmp_path)
@@ -234,3 +238,28 @@ def test_an_eval_run_that_ends_in_an_error_names_the_error_in_the_verdict(tmp_pa
         "status": "failed", "kind": "not_run",
         "detail": "bj answer --eval wrote no answer.json: bj: error: the analysis by_pool returns no column swaps",
     }
+
+
+def test_the_verdict_never_reads_an_eval_answer_the_model_left(tmp_path):
+    env, outputs = build_run(tmp_path, bj="error")
+    ship(tmp_path)
+    left = tmp_path / "answers/sample/eval/answer.json"
+    left.parent.mkdir(parents=True)
+    # Dated ahead, so only the step's rm keeps it from passing as this run's answer.
+    left.write_text(json.dumps({"answered_at": "2099-01-01T00:00:00Z",
+                                "checks": [{"name": "reference_match", "status": "passed", "detail": "0 mismatches"}]}))
+    verdict = run_step("verdict", env, outputs, tmp_path)
+    assert (verdict["status"], verdict["kind"]) == ("failed", "not_run")
+    assert not left.exists()
+
+
+def test_the_verdict_keeps_the_narrative_the_model_wrote_for_the_eval_window(tmp_path):
+    env, outputs = build_run(tmp_path, bj="pass")
+    ship(tmp_path)
+    eval_dir = tmp_path / "answers/sample/eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "answer.md").write_text("The model's narrative.\n")
+    verdict = run_step("verdict", env, outputs, tmp_path)
+    assert (verdict["status"], verdict["kind"]) == ("passed", "passed")
+    assert (eval_dir / "previous/answer.md").exists()
+    assert (eval_dir / "answer.md").read_text() == "The model's narrative.\n"
