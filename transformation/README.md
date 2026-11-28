@@ -15,7 +15,7 @@ Ethereum hex addresses are lowercased in staging. Solana and Bitcoin addresses a
 ## Invariants
 
 - Raw tables live in `RAW_SCHEMA` (`raw`); every model builds in `DBT_SCHEMA` (`analytics`). dbt reads both from the environment, and falls back to those defaults when they are unset: `DBT_SCHEMA` in `profiles.yml`, `RAW_SCHEMA` in each staging `_*__sources.yml`. The `WAREHOUSE_*` settings have no defaults.
-- Staging builds views and marts build tables (`dbt_project.yml`). Intermediate models build views too (`intermediate: +materialized: view`).
+- Staging builds views and marts build tables (`dbt_project.yml`). Intermediate models build views by default (`intermediate: +materialized: view`), except four Polymarket models that build tables with `config(materialized='table')`: `int_polygon_polymarket_ctf_conditions`, `int_polygon_polymarket_ctf_exchange_v2_orders`, `int_polygon_polymarket_ctf_position_changes` and `int_polymarket_wallet_ledger` ([intermediate/polymarket](models/intermediate/polymarket/README.md)).
 
 ## Verification
 

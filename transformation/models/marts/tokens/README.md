@@ -2,7 +2,7 @@
 
 ## Overview
 
-Each token's latest name, symbol and decimals, one row per chain and token in `evm-erc20-metadata`'s `addresses.json`. This folder is the `tokens` pipeline: `orchestration/pipeline/schedules.py` makes a Dagster job of it (cron `0 6 * * *`) that builds this mart and everything upstream of it, ingestion included. The mart builds as a table (`marts: +materialized: table` in `transformation/dbt_project.yml`). The per-chain readings are in [intermediate/tokens](../../intermediate/tokens/README.md).
+Each token's latest name, symbol and decimals, one row per chain and token in `evm-erc20-metadata`'s `addresses.json`. This folder is the `tokens` pipeline: `orchestration/pipeline/schedules.py` makes a Dagster job of it (cron `DEFAULT_CRON` unless `CRON_OVERRIDES` names it) that builds this mart and everything upstream of it, ingestion included. The mart builds as a table (`marts: +materialized: table` in `transformation/dbt_project.yml`). The per-chain readings are in [intermediate/tokens](../../intermediate/tokens/README.md).
 
 ## Interface
 
