@@ -1,6 +1,9 @@
+import os
 import subprocess
+from pathlib import Path
 
 import pytest
+import yaml
 
 from pipeline import cli
 from pipeline.cli import BadInput, affected
@@ -134,3 +137,39 @@ def test_cli_passes_the_ref(tmp_path, monkeypatch):
     monkeypatch.setattr(affected, "run", lambda root, ref: seen.append((root, ref)) or 0)
     assert cli.main(["questions", "--affected", "origin/main"]) == 0
     assert seen == [(tmp_path, "origin/main")]
+
+
+def test_a_missing_git_is_bad_input_in_one_line(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "REPO_ROOT", tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert cli.main(["questions", "--affected", "main"]) == 2
+    assert capsys.readouterr().err.endswith(": error: git is not on PATH; --affected needs it to list the changed files\n")
+
+
+def test_a_git_that_hangs_is_bad_input_in_one_line(tmp_path, monkeypatch, capsys):
+    hang = tmp_path / "bin" / "git"
+    hang.parent.mkdir()
+    hang.write_text("#!/bin/sh\nexec /bin/sleep 5\n")
+    hang.chmod(0o755)
+    monkeypatch.setattr(cli, "REPO_ROOT", tmp_path)
+    monkeypatch.setenv("PATH", str(hang.parent))
+    monkeypatch.setattr(affected, "GIT_TIMEOUT_SECONDS", 0.2)
+    assert cli.main(["questions", "--affected", "main"]) == 2
+    assert capsys.readouterr().err.endswith(": error: git rev-parse took longer than 0.2s\n")
+
+
+def test_the_ci_step_closes_the_summary_fence_when_bj_fails(tmp_path):
+    workflow = yaml.safe_load((Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text())
+    step = next(step for job in workflow["jobs"].values() for step in job["steps"]
+                if step.get("name") == "List the answers this change can move")
+    for tool, script in {"git": "exit 0", "uv": "echo partial; echo 'bj: error: dbt parse failed' >&2; exit 2"}.items():
+        fake = tmp_path / tool
+        fake.write_text(f"#!/bin/sh\n{script}\n")
+        fake.chmod(0o755)
+    summary = tmp_path / "summary.md"
+    # GitHub runs `shell: bash` as `bash --noprofile --norc -eo pipefail {0}`.
+    ran = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]], cwd=tmp_path,
+                         env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "BASE_REF": "main",
+                              "GITHUB_STEP_SUMMARY": str(summary)}, capture_output=True, text=True)
+    assert ran.returncode == 2
+    assert summary.read_text() == "```\npartial\n```\n"
