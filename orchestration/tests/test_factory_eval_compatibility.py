@@ -7,6 +7,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -265,6 +266,19 @@ case "$*" in
   "pr view"*"url"*) echo https://github.com/owner/repo/pull/7 ;;
 esac
 """
+# uv as publish must call it: PyYAML pinned to orchestration's uv.lock, and no project, config or
+# .python-version file from the checkout the patch wrote. It logs the call and runs the script here.
+PYYAML = next(p["version"] for p in tomllib.loads((REPO / "orchestration/uv.lock").read_text())["package"] if p["name"] == "pyyaml")
+PINNED = f"run --no-project --no-config --python {WORKFLOW['env']['PYTHON_VERSION']} --with pyyaml=={PYYAML} python -I "
+FAKE_PUBLISH_UV = """\
+#!/bin/sh
+echo "$*" >> "$UV_LOG"
+case "$*" in
+  "{pinned}"*) shift 9; exec {python} -I "$@" ;;
+esac
+echo "fake uv: not the pinned call: $*" >&2
+exit 9
+"""
 
 
 def run_publish_step(step_id, env, context, tmp_path):
@@ -287,7 +301,10 @@ def publish_run(tmp_path, work_verdict, comments=None):
     gh = tmp_path / "bin/gh"
     gh.parent.mkdir()
     gh.write_text(FAKE_GH)
-    gh.chmod(0o755)
+    uv = tmp_path / "bin/uv"
+    uv.write_text(FAKE_PUBLISH_UV.format(pinned=PINNED, python=shlex.quote(sys.executable)))
+    for fake in (gh, uv):
+        fake.chmod(0o755)
     scope = f"<!-- factory:scope -->\nThe scope.\n\n```yaml\n{SCOPE}```\n\n```csv\n{REFERENCE}```\n"
     path = tmp_path / "publish-comments.json"
     path.write_text(json.dumps(comments if comments is not None else [[{"user": {"login": BOT, "type": "Bot"}, "body": scope}]]))
@@ -297,6 +314,7 @@ def publish_run(tmp_path, work_verdict, comments=None):
         **os.environ, "PATH": f"{gh.parent}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp_path / "publish-temp"),
         "GH_REPO": "owner/repo", "ISSUE": "12", "RUN_URL": "https://example.com/run", "BASE": "main",
         "BRANCH": "factory/12-sample", "SLUG": "sample", "FAKE_COMMENTS": str(path), "GH_LOG": str(tmp_path / "gh.log"),
+        "UV_LOG": str(tmp_path / "uv.log"), "PYTHON_VERSION": WORKFLOW["env"]["PYTHON_VERSION"],
     }
     context = {"steps.app.outputs.token": "token", "needs.claim.outputs.bot": BOT,
                "steps.glue.outputs.dir": str(REPO / ".github/factory"),
@@ -326,6 +344,16 @@ def test_publish_finds_a_reference_the_model_changed_whatever_the_work_job_said(
     body = (tmp_path / "publish-temp/pr-body.md").read_text()
     assert f"| Reference check `reference_match` | failed: {reference['detail']} |" in body
     assert "Refs #12" in body and "Closes #12" not in body
+    uv_calls = (tmp_path / "uv.log").read_text().splitlines()
+    assert [call.split()[10] for call in uv_calls] == ["extract", "reference-check"]
+    assert all(call.startswith(PINNED) for call in uv_calls)
+
+
+def test_publish_sets_up_uv_without_a_cache():
+    setup = next(step for step in PUBLISH if str(step.get("uses", "")).startswith("astral-sh/setup-uv@"))
+    work_setup = next(step for step in STEPS if str(step.get("uses", "")).startswith("astral-sh/setup-uv@"))
+    assert setup["uses"] == work_setup["uses"]
+    assert setup["with"] == {"enable-cache": False}
 
 
 def test_publish_keeps_the_work_verdict_when_the_reference_is_as_scoped(tmp_path):
