@@ -167,6 +167,20 @@ class Coverage:
                 gaps.append(f"{key} not in addresses.json: {', '.join(missing)}")
         return gaps
 
+    def proven(self, wanted: dict[str, list[str]], *, all_wallets: bool = False) -> dict[str, Any]:
+        """to_json(), with the filter and blocks the recorded loads prove for `wanted` in place of
+        addresses.json's. Without records, the cursor's blocks under the file's filter, narrowed by `wanted`."""
+        if self.evidence is None:
+            wanted = {**self.filter, **wanted}
+            ranges = [self.covered] if self.covered and not self.gaps(self.covered, wanted, all_wallets=all_wallets) else []
+        else:
+            ranges = self.verified_ranges(wanted, all_wallets=all_wallets)
+        result = {**self.to_json(), "filter": wanted, "covered": list(ranges[0]) if len(ranges) == 1 else None,
+                  "verified_ranges": [list(pair) for pair in ranges]}
+        if self.evidence is not None:
+            result["provenance"] = "verified" if result["covered"] else "unverified"
+        return result
+
     def to_json(self) -> dict[str, Any]:
         result = {
             "source": self.name,

@@ -75,7 +75,7 @@ def run(api, repo_root: Path, slug: str, window_key: WindowKey = "window") -> in
     if question.blocks:
         test_variables["window"] = question.blocks
     with api.question_paths(*paths):
-        tests = api.run_dbt_tests(project, question.analyses, coverages, [manifest["nodes"][t]["name"] for t in stale],
+        tests = api.run_dbt_tests(project, question.analyses, api.coverage_var(streams, coverages), [manifest["nodes"][t]["name"] for t in stale],
                                   **({"parameters": test_variables} if test_variables else {}))
     if len(stale) < len(above):
         tests = replace(tests, detail=f"{tests.detail}; {len(above) - len(stale)} upstream passed since the marts were built")

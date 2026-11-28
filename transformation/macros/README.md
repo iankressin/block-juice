@@ -20,7 +20,7 @@ The dbt project's Jinja macros. They fall into three groups: the window and toke
 
 ### Test helpers
 
-- `erc20_balance_pairs.sql`: `erc20_balance_pairs()`. Pairs of consecutive readings in `ref('stg_ethereum__erc20_balances')` per wallet and token: `wallet`, `token`, `from_block`, `to_block`, `balance_change`. It covers each interval in `var('coverage')['ethereum.erc20_transfers']` (`verified_ranges`, or `covered`), from the block before the interval, for the coverage filter's `tokens` and, when given, `wallets`. Called by `tests/erc20_transfers_match_balances.sql` and `tests/erc20_transfers_match_balances_has_pairs.sql`.
+- `erc20_balance_pairs.sql`: `erc20_balance_pairs()`. Pairs of consecutive readings in `ref('stg_ethereum__erc20_balances')` per wallet and token: `wallet`, `token`, `from_block`, `to_block`, `balance_change`. It covers each interval in `var('coverage')['ethereum.erc20_transfers']` (`verified_ranges`, or `covered`), from the block before the interval, for the coverage filter's `tokens` and, when given, `wallets`. `bj answer` fills that entry from the answer's own input `filter` and the ranges the recorded loads prove for it, not from the source's `addresses.json`. Called by `tests/erc20_transfers_match_balances.sql` and `tests/erc20_transfers_match_balances_has_pairs.sql`.
 
 ### Mart builds and raw-table indexes
 

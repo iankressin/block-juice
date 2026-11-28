@@ -128,6 +128,21 @@ def coverage_check(
     return Check("coverage", passed, "; ".join(details))
 
 
+def coverage_var(inputs: Iterable[SourceInput], coverages: dict[str, Coverage]) -> dict[str, dict[str, Any]]:
+    """var('coverage') for the dbt tests: per stream source, what its recorded loads prove for the
+    inputs' own filter, as coverage_check reads them. Inputs that share a source take the narrowest
+    filter that holds each one's: the keys they all name, with every value any of them names."""
+    grouped: dict[str, list[SourceInput]] = {}
+    for i in inputs:
+        grouped.setdefault(i.source, []).append(i)
+    var = {}
+    for source, group in grouped.items():
+        keys = set.intersection(*(set(i.filter) for i in group))
+        wanted = {key: sorted({value for i in group for value in i.filter[key]}) for key in sorted(keys)}
+        var[source] = coverages[source].proven(wanted, all_wallets=any(i.all_wallets for i in group))
+    return var
+
+
 def loaded_check(inputs: Iterable[SourceInput], coverages: dict[str, Coverage]) -> Check:
     """Lists each stream input's recorded loads. Fails when a filter narrowed a load, when none is
     recorded, or when blocks were loaded before coverage was recorded, unless the input sets allow_narrowed."""
@@ -331,18 +346,17 @@ def dagster_history(manifest: dict, tests: dict[str, list[str]]) -> tuple[dict[s
 
 
 def run_dbt_tests(
-    project: Path, names: Sequence[str], coverages: dict[str, Coverage], upstream: Sequence[str] = (), parameters=None
+    project: Path, names: Sequence[str], coverage: dict[str, dict[str, Any]], upstream: Sequence[str] = (), parameters=None
 ) -> Check:
     """The dbt tests on the marts the analyses read, the tests tagged `coverage` upstream of them, and
     `upstream`: the other tests above the marts that have not passed since the marts were built (stale_tests).
     The rest passed in the runs that built the marts, and a pipeline's dbt build skips what sits downstream
     of a failure. Tests tagged `coverage`, such as tests/erc20_transfers_match_balances.sql, reconcile
     history with state over what each stream source loaded, which only bj answer passes, in
-    var('coverage'); in a build they compare nothing, so bj answer always runs them."""
-    loaded = {name: c.to_json() for name, c in coverages.items()}
+    var('coverage') (coverage_var); in a build they compare nothing, so bj answer always runs them."""
     values = dict(parameters or {})
-    if loaded:
-        values["coverage"] = loaded
+    if coverage:
+        values["coverage"] = coverage
     variables = ("--vars", json.dumps(values)) if values else ()
     selection = [selector for name in names for selector in (f"1+{name}", f"+{name},tag:coverage")]
     selection += list(upstream)
