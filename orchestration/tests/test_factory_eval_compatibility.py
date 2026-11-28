@@ -217,19 +217,6 @@ def test_the_verdict_of_a_reference_shipped_as_scoped_is_bjs(tmp_path):
     assert (verdict["status"], verdict["kind"]) == ("passed", "passed")
 
 
-def test_a_build_that_edits_the_reference_and_the_scope_files_gets_a_mismatch_before_bj_runs(tmp_path):
-    env, outputs = build_run(tmp_path, bj="pass")
-    widened = QUESTION.replace("value: 0}", "value: 5}")
-    ship(tmp_path, widened, REFERENCE.replace(",4127", ",4100"))
-    (tmp_path / ".factory/scope.yaml").write_text(SCOPE.replace("value: 0}", "value: 5}"))
-    (tmp_path / ".factory/reference.csv").write_text(REFERENCE.replace(",4127", ",4100"))
-    verdict = run_step("verdict", env, outputs, tmp_path)
-    assert (verdict["status"], verdict["kind"]) == ("failed", "mismatch")
-    assert verdict["detail"].startswith("answers/sample/reference.csv lacks 1 scope row(s), first 0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640,4127;")
-    assert "answers/sample/question.yaml reference.tolerance is" in verdict["detail"]
-    assert not (tmp_path / "answers/sample/eval/answer.json").exists()
-
-
 def test_an_eval_run_that_ends_in_an_error_names_the_error_in_the_verdict(tmp_path):
     env, outputs = build_run(tmp_path, bj="error")
     ship(tmp_path)
@@ -263,3 +250,99 @@ def test_the_verdict_keeps_the_narrative_the_model_wrote_for_the_eval_window(tmp
     assert (verdict["status"], verdict["kind"]) == ("passed", "passed")
     assert (eval_dir / "previous/answer.md").exists()
     assert (eval_dir / "answer.md").read_text() == "The model's narrative.\n"
+
+
+# The publish job's steps, run as the workflow has them on a runner the model never touched. Each `${{ a || b }}`
+# takes the first of its terms that is set. gh logs each call and answers the few the steps make.
+PUBLISH = WORKFLOW["jobs"]["publish"]["steps"]
+CONTEXT = re.compile(r"^\$\{\{ (.+) \}\}$")
+FAKE_GH = """\
+#!/bin/sh
+echo "$*" >> "$GH_LOG"
+case "$*" in
+  *"/comments"*) cat "$FAKE_COMMENTS" ;;
+  *"/compare/"*) echo 1 ;;
+  "pr view"*"url"*) echo https://github.com/owner/repo/pull/7 ;;
+esac
+"""
+
+
+def run_publish_step(step_id, env, context, tmp_path):
+    step = next(step for step in PUBLISH if step.get("id") == step_id)
+
+    def resolve(value):
+        m = CONTEXT.match(str(value))
+        terms = [term.strip() for term in m[1].split("||")] if m else []
+        return next((context[term] for term in terms if context.get(term)), "") if m else str(value)
+
+    output = tmp_path / f"publish-{step_id}.output"
+    output.write_text("")
+    wired = {name: resolve(value) for name, value in (step.get("env") or {}).items()}
+    run_script(step["run"], {**env, **wired, "GITHUB_OUTPUT": str(output)}, tmp_path)
+    return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+
+def publish_run(tmp_path, work_verdict, comments=None):
+    """A publish runner after the patch applied: the checkout holds what the model shipped."""
+    gh = tmp_path / "bin/gh"
+    gh.parent.mkdir()
+    gh.write_text(FAKE_GH)
+    gh.chmod(0o755)
+    scope = f"<!-- factory:scope -->\nThe scope.\n\n```yaml\n{SCOPE}```\n\n```csv\n{REFERENCE}```\n"
+    path = tmp_path / "publish-comments.json"
+    path.write_text(json.dumps(comments if comments is not None else [[{"user": {"login": BOT, "type": "Bot"}, "body": scope}]]))
+    (tmp_path / "publish-temp/out").mkdir(parents=True)
+    (tmp_path / "publish-temp/out/model.txt").write_text("success\n")
+    env = {
+        **os.environ, "PATH": f"{gh.parent}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp_path / "publish-temp"),
+        "GH_REPO": "owner/repo", "ISSUE": "12", "RUN_URL": "https://example.com/run", "BASE": "main",
+        "BRANCH": "factory/12-sample", "SLUG": "sample", "FAKE_COMMENTS": str(path), "GH_LOG": str(tmp_path / "gh.log"),
+    }
+    context = {"steps.app.outputs.token": "token", "needs.claim.outputs.bot": BOT,
+               "steps.glue.outputs.dir": str(REPO / ".github/factory"),
+               **{f"needs.work.outputs.{key}": value for key, value in work_verdict.items()},
+               **{f"needs.work.outputs.{name}": "success" for name in ("typecheck", "package_tests", "dbt_parse", "pytest")}}
+    return env, context
+
+
+def test_publish_finds_a_reference_the_model_changed_whatever_the_work_job_said(tmp_path):
+    env, outputs = build_run(tmp_path, bj="pass")
+    widened = QUESTION.replace("value: 0}", "value: 5}")
+    ship(tmp_path, widened, REFERENCE.replace(",4127", ",4100"))
+    # The model can rewrite whatever the work job checks with, so its verdict there can say passed.
+    (tmp_path / ".factory/scope.yaml").write_text(SCOPE.replace("value: 0}", "value: 5}"))
+    (tmp_path / ".factory/reference.csv").write_text(REFERENCE.replace(",4127", ",4100"))
+    work = {"status": "passed", "kind": "passed", "detail": "0 mismatches over tolerance"}
+    env, context = publish_run(tmp_path, work)
+    reference = run_publish_step("reference", env, context, tmp_path)
+    assert (reference["status"], reference["kind"]) == ("failed", "mismatch")
+    assert reference["detail"].startswith("answers/sample/reference.csv lacks 1 scope row(s), first 0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640,4127;")
+    assert "answers/sample/question.yaml reference.tolerance is" in reference["detail"]
+
+    context.update({f"steps.reference.outputs.{key}": value for key, value in reference.items()})
+    run_publish_step("pr", env, context, tmp_path)
+    calls = (tmp_path / "gh.log").read_text()
+    assert "pr edit factory/12-sample --add-label reference-mismatch" in calls
+    body = (tmp_path / "publish-temp/pr-body.md").read_text()
+    assert f"| Reference check `reference_match` | failed: {reference['detail']} |" in body
+    assert "Refs #12" in body and "Closes #12" not in body
+
+
+def test_publish_keeps_the_work_verdict_when_the_reference_is_as_scoped(tmp_path):
+    ship(tmp_path)
+    work = {"status": "failed", "kind": "not_run", "detail": "coverage failed: evm-uniswap-v3 not loaded"}
+    env, context = publish_run(tmp_path, work)
+    assert run_publish_step("reference", env, context, tmp_path) == {}
+    run_publish_step("pr", env, context, tmp_path)
+    assert "pr edit factory/12-sample --add-label not-verified" in (tmp_path / "gh.log").read_text()
+    assert "| Reference check `reference_match` | failed: coverage failed: evm-uniswap-v3 not loaded |" in (
+        tmp_path / "publish-temp/pr-body.md").read_text()
+
+
+def test_publish_fails_the_verdict_when_it_cannot_check_the_reference(tmp_path):
+    ship(tmp_path)
+    env, context = publish_run(tmp_path, {"status": "passed", "kind": "passed", "detail": "0 mismatches over tolerance"}, comments=[[]])
+    assert run_publish_step("reference", env, context, tmp_path) == {
+        "status": "failed", "kind": "not_run",
+        "detail": f"the reference check could not run: factory.py extract: the ticket has no scope comment from {BOT}",
+    }
