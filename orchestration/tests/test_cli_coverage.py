@@ -443,6 +443,16 @@ def test_a_question_that_leaves_a_restricted_key_out_fails_and_names_it():
     assert read.gaps((100, 180), {"tokens": [USDC], "wallets": [WALLET]}) == []
 
 
+def test_the_filter_hint_shows_only_when_naming_the_keys_would_cover_the_window():
+    read = replace(loaded(), evidence=(evidence(100, 180, NARROWED),), dataset_hash="dataset")
+    gaps = read.gaps((100, 250), {"tokens": [USDC]})
+    assert gaps and "add wallets" not in gaps[0]
+    # A later load over every wallet covers the rest, so naming wallets is all the input lacks.
+    later = replace(read, evidence=read.evidence + (evidence(181, 250),))
+    assert "add wallets" in later.gaps((100, 250), {"tokens": [USDC]})[0]
+    assert later.gaps((100, 250), {"tokens": [USDC], "wallets": [WALLET]}) == []
+
+
 def test_a_later_edit_to_addresses_json_does_not_change_an_old_answers_verdict():
     old = replace(loaded(), evidence=(evidence(100, 180, NARROWED),), dataset_hash="dataset")
     # Another question adds a token to the file. The record that proved the old answer is unchanged.

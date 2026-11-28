@@ -134,7 +134,10 @@ class Coverage:
             if any(begin <= first and end >= last for begin, end in ranges):
                 return []
             unnamed = self.unnamed_keys(wanted, all_wallets=all_wallets)
-            if unnamed:
+            # An empty list stands for values each load holds: the hint shows only when naming the
+            # keys would cover the window, not when the loads stop short of it anyway.
+            named = self.verified_ranges({**wanted, **dict.fromkeys(unnamed, [])}, all_wallets=all_wallets)
+            if unnamed and any(begin <= first and end >= last for begin, end in named):
                 keys = ", ".join(unnamed)
                 return [f"the recorded loads restrict {keys}, which the input's filter does not name; "
                         f"add {keys} to the input's filter in question.yaml"]
