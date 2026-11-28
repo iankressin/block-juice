@@ -291,9 +291,9 @@ GAP = "evm-uniswap-v3 (loaded 23580000-23584000): blocks 23584001-23587000 not l
 
 @pytest.mark.parametrize("checks, output", [
     ([("coverage", "failed", GAP), ("reference_match", "failed", "40 mismatches over tolerance; first: (a) missing_in_actual")],
-     "status=failed\nkind=not_run\ndetail=coverage failed: evm-uniswap-v3 (loaded 23580000-23584000): blocks 23584001-23587000 not loaded\n"),
+     "status=failed\nkind=not_run\ndetail=coverage failed: " + GAP + "\n"),
     ([("coverage", "failed", GAP), ("reference_match", "passed", "0 mismatches over tolerance")],
-     "status=failed\nkind=not_run\ndetail=coverage failed: evm-uniswap-v3 (loaded 23580000-23584000): blocks 23584001-23587000 not loaded\n"),
+     "status=failed\nkind=not_run\ndetail=coverage failed: " + GAP + "\n"),
     ([("loaded", "failed", "evm-uniswap-v3: no load recorded"), ("freshness", "failed", "stale"), ("reference_match", "failed", "2 mismatches over tolerance; first: (a) over_tolerance")],
      "status=failed\nkind=mismatch\ndetail=2 mismatches over tolerance\n"),
 ])
@@ -301,6 +301,17 @@ def test_a_window_the_eval_did_not_fully_load_is_not_run_and_no_other_check_is(t
     path = write_json(tmp_path / "answer.json", eval_answer(*checks))
     assert factory.main(["verdict", str(path), SINCE]) == 0
     assert capsys.readouterr().out == output
+
+
+def test_a_long_coverage_detail_stays_one_short_line(tmp_path, capsys):
+    gaps = "; ".join(f"evm-uniswap-v3 (loaded 1-2):\tblocks {n}-{n + 1} not loaded" for n in range(100))
+    path = write_json(tmp_path / "answer.json", eval_answer(("coverage", "failed", gaps)))
+    assert factory.main(["verdict", str(path), SINCE]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[:2] == ["status=failed", "kind=not_run"] and len(lines) == 3
+    detail = lines[2].removeprefix("detail=")
+    assert detail.startswith("coverage failed: evm-uniswap-v3 (loaded 1-2): blocks 0-1 not loaded; evm-uniswap-v3")
+    assert len(detail) == factory.DETAIL_MAX_CHARS and detail.endswith("…")
 
 
 ANSWER = "answers/uni-v3-swaps-2026-10-15"

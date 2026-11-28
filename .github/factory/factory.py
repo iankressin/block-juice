@@ -256,8 +256,9 @@ def verdict(answer: dict | None, since: str, error: str = "") -> tuple[str, str]
     `passed` only when its `reference_match` check passed. `mismatch` when that check failed, with the check's
     detail up to its first `;`. `not_run` when there is no new answer, when its `coverage` check failed, or when
     it has no such check: the pipeline is unproven, not wrong, and the PR says so with a label of its own. A
-    window the eval did not fully load misses rows, so the comparison over it proves nothing either way. `error`
-    is what bj printed on stderr; with no answer, its last line says why bj stopped."""
+    window the eval did not fully load misses rows, so the comparison over it proves nothing either way. A failed
+    `coverage` check keeps its whole detail, since each part names one input and the first can be one that passed.
+    `error` is what bj printed on stderr; with no answer, its last line says why bj stopped."""
     if answer is None:
         why = next((line for line in reversed(error.splitlines()) if line.strip()), "")
         return "not_run", "bj answer --eval wrote no answer.json" + (f": {why}" if why else "")
@@ -271,7 +272,7 @@ def verdict(answer: dict | None, since: str, error: str = "") -> tuple[str, str]
     checks = answer.get("checks", [])
     coverage = next((c for c in checks if c.get("name") == "coverage"), None)
     if coverage is not None and coverage.get("status") == "failed":
-        return "not_run", "coverage failed: " + str(coverage.get("detail") or "").split(";")[0].strip()
+        return "not_run", "coverage failed: " + str(coverage.get("detail") or "").strip()
     found = [c for c in checks if c.get("name") == "reference_match"]
     if not found:
         return "not_run", "the answer has no reference_match check"
