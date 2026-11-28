@@ -45,9 +45,10 @@ def source_tables(text: str, source: str, path: Path) -> list[str]:
         raise BadInput(f"{path} is not a dbt sources file this command can read: {error}") from None
 
 
+# Names are quoted, since YAML reads a bare null, true or yes as something other than a string.
 def table_yaml(source: str, table: str) -> str:
     return (
-        f"      - name: {table}\n"
+        f"      - name: \"{table}\"\n"
         f"        identifier: {source}_{table}\n"
         "        columns:\n"
         "          - name: id\n"
@@ -61,7 +62,7 @@ def sources_yaml(source: str, table: str) -> str:
         "\n"
         "# Source name + table name must match the ingestion Source's `name` + `table`.\n"
         "sources:\n"
-        f"  - name: {source}\n"
+        f"  - name: \"{source}\"\n"
         "    schema: \"{{ env_var('RAW_SCHEMA', 'raw') }}\"\n"
         "    tables:\n" + table_yaml(source, table)
     )
