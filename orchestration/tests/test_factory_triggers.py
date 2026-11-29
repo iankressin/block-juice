@@ -108,8 +108,10 @@ def test_a_patch_that_holds_the_secret_stays_out_of_the_artifact_and_stops_the_p
     workflow = jobs(REPO / ".github/workflows/factory-core-build.yml")
     assert workflow["work"]["outputs"]["leaked"] == "${{ steps.transcript.outputs.leaked }}"
     collect = next(step for step in workflow["work"]["steps"] if step.get("id") == "transcript")["run"]
-    searched = collect.index('leaks "$RUNNER_TEMP/patch-list" CLAUDE_CODE_OAUTH_TOKEN')
-    assert searched < collect.index('rm -f "$RUNNER_TEMP/out/changes.patch"') < collect.index('echo "leaked=true"')
+    # The search reads the files too: a binary file's bytes do not show in a patch's text.
+    listed = collect.index("git diff --cached -z --name-only --no-renames --diff-filter=AM")
+    searched = collect.index('python3 -I "$FACTORY/factory.py" leaks "$RUNNER_TEMP/leak-list" CLAUDE_CODE_OAUTH_TOKEN')
+    assert listed < searched < collect.index('rm -f "$RUNNER_TEMP/out/changes.patch"') < collect.index('echo "leaked=true"')
     assert searched < collect.index('scrub "$RUNNER_TEMP/out"'), "the mask runs first and hides what the search looks for"
     assert "needs.work.outputs.leaked != 'true'" in workflow["verify"]["if"]
     mask = next(step for step in workflow["publish"]["steps"] if step.get("name") == "Mask secrets in the PR body")

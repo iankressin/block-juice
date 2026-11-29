@@ -328,17 +328,24 @@ jobs:
           if [ -d ~/.claude/projects ]; then cp -R ~/.claude/projects/. "$RUNNER_TEMP/transcript/"; fi
           if [ -f "$EXECUTION_FILE" ]; then cp "$EXECUTION_FILE" "$RUNNER_TEMP/transcript/"; fi
           # A patch that holds the credential, as is or encoded, stays out of the artifact, which any signed-in
-          # user can read: the mask below hides only the plain form. The finding crosses as an output, so publish
-          # refuses the push and says to rotate the key. A search that cannot run counts as a finding.
+          # user can read: the mask below hides only the plain form. The search reads the patch and each file it
+          # adds or changes, since a binary file's bytes do not show in a patch's text. The finding crosses as an
+          # output, so publish refuses the push and says to rotate the key. A search that cannot run counts as a
+          # finding. The glue runs on the system's python3, which needs nothing from the project the model edited.
+          # Like the mask, this runs where the model worked: it guards against a slip, and publish's own checks
+          # decide what is pushed.
           if [ -f "$RUNNER_TEMP/out/changes.patch" ]; then
-            printf '%s\0' "$RUNNER_TEMP/out/changes.patch" > "$RUNNER_TEMP/patch-list"
-            if ! uv run --project orchestration python "$FACTORY/factory.py" leaks "$RUNNER_TEMP/patch-list" CLAUDE_CODE_OAUTH_TOKEN; then
+            {
+              printf '%s\0' "$RUNNER_TEMP/out/changes.patch"
+              git diff --cached -z --name-only --no-renames --diff-filter=AM
+            } > "$RUNNER_TEMP/leak-list"
+            if ! python3 -I "$FACTORY/factory.py" leaks "$RUNNER_TEMP/leak-list" CLAUDE_CODE_OAUTH_TOKEN; then
               rm -f "$RUNNER_TEMP/out/changes.patch"
               echo "leaked=true" >> "$GITHUB_OUTPUT"
             fi
           fi
-          uv run --project orchestration python "$FACTORY/factory.py" scrub "$RUNNER_TEMP/transcript" CLAUDE_CODE_OAUTH_TOKEN
-          uv run --project orchestration python "$FACTORY/factory.py" scrub "$RUNNER_TEMP/out" CLAUDE_CODE_OAUTH_TOKEN
+          python3 -I "$FACTORY/factory.py" scrub "$RUNNER_TEMP/transcript" CLAUDE_CODE_OAUTH_TOKEN
+          python3 -I "$FACTORY/factory.py" scrub "$RUNNER_TEMP/out" CLAUDE_CODE_OAUTH_TOKEN
 
       # Only after the mask above ended well: a failed mask must not publish what it was meant to hide.
       - uses: actions/upload-artifact@v4
