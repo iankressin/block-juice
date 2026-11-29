@@ -161,27 +161,39 @@ def load_question(
     return question
 
 
-HEX = re.compile(r"^0x[0-9a-fA-F]+$")
+HEX = re.compile(r"0x[0-9a-fA-F]+")
 
 
 def input_filters(question: Question) -> dict[str, dict[str, list[str]]]:
     """The filter of each named input, as the dbt var 'inputs'. Staging lowercases EVM addresses, so hex
-    goes lowercase; a value SQL would misread inside quotes is refused."""
-    filters: dict[str, dict[str, list[str]]] = {}
-    for item in question.inputs:
-        name = item.get("name")
-        if name is None or "filter" not in item:
+    goes lowercase. load_question has already refused the values SQL would misread."""
+    return {
+        item["name"]: {key: [v.lower() if HEX.fullmatch(v) else v for v in values] for key, values in item["filter"].items()}
+        for item in question.inputs
+        if "name" in item and "filter" in item
+    }
+
+
+def _check_input_filters(inputs: list[dict[str, Any]], label: str) -> None:
+    """The values each named filter hands an analysis through input_values, checked before any dbt work."""
+    named: dict[str, int] = {}
+    for index, item in enumerate(inputs):
+        if "name" not in item or "filter" not in item:
             continue
-        label = f"answers/{question.slug}/question.yaml"
-        if name in filters:
-            raise BadInput(f"{label}: two inputs named {name}")
-        filters[name] = {}
+        if item["name"] in named:
+            raise BadInput(
+                f"{label}: 'inputs[{index}].name' is {item['name']!r}, which 'inputs[{named[item['name']]}]' also has;"
+                " two inputs with a filter need two names"
+            )
+        named[item["name"]] = index
         for key, values in item["filter"].items():
             for value in values:
                 if "'" in value or "\\" in value:
-                    raise BadInput(f"{label}: inputs.{name}.filter.{key} holds {value!r}, which may not hold ' or \\")
-            filters[name][key] = [v.lower() if HEX.match(v) else v for v in values]
-    return filters
+                    raise BadInput(f"{label}: 'inputs[{index}].filter.{key}' holds {value!r}, which may not hold ' or \\")
+                # A stray space would keep a hex value from matching, and from being lowercased.
+                compact = "".join(value.split())
+                if value != compact and HEX.fullmatch(compact):
+                    raise BadInput(f"{label}: 'inputs[{index}].filter.{key}' holds {value!r}; remove the whitespace")
 
 
 def _resolve_question(slug: str, label: str, raw: dict, authored: bytes, window_key: WindowKey) -> Question:
@@ -222,6 +234,7 @@ def _resolve_question(slug: str, label: str, raw: dict, authored: bytes, window_
         if not isinstance(allow_narrowed, bool):
             raise BadInput(f"{label}: 'inputs[{index}].allow_narrowed' must be boolean")
         sources.append(SourceInput(item["source"], wanted, all_wallets, allow_narrowed))
+    _check_input_filters(raw.get("inputs", []), label)
     resolved_parameters, policy = validate_contracts(raw)
     if "eval_values" in raw:
         evaluation, _ = validate_contracts({**raw, "values": {**raw.get("values", {}), **raw["eval_values"]}})
