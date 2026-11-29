@@ -178,7 +178,8 @@ jobs:
           FACTORY: ${{ steps.glue.outputs.dir }}
         run: |
           raw="$RUNNER_TEMP/raw"
-          pr=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          # This repo's own PR for the branch: a pull request from a fork can carry the same branch name.
+          pr=$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
           if [ -n "$pr" ]; then
             gh api "repos/$GH_REPO/pulls/$pr" > "$raw/pull.json"
             gh api --paginate --slurp "repos/$GH_REPO/pulls/$pr/reviews" > "$raw/reviews.json"
@@ -612,7 +613,9 @@ jobs:
             echo
             echo "Build run: $RUN_URL"
           } > "$body"
-          pr=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          # This repo's own PR for the branch: a pull request from a fork can carry the same branch name, so
+          # every call below names the PR by its number.
+          pr=$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
           if [ -n "$pr" ]; then
             gh pr edit "$pr" --body-file "$body"
           elif [ "$(gh api "repos/$GH_REPO/compare/$BASE...$BRANCH" --jq .ahead_by)" = 0 ]; then
@@ -620,9 +623,13 @@ jobs:
             echo "nothing=true" >> "$GITHUB_OUTPUT"
             exit 0
           else
-            gh pr create --draft --base "$BASE" --head "$BRANCH" --title "$TITLE" --body-file "$body"
+            url=$(gh pr create --draft --base "$BASE" --head "$BRANCH" --title "$TITLE" --body-file "$body")
+            pr=${url##*/}
           fi
-          labels=$(gh pr view "$BRANCH" --json labels --jq '.labels[].name')
+          case "$pr" in
+            ''|*[!0-9]*) echo "::error::gh did not say which PR it opened"; exit 1 ;;
+          esac
+          labels=$(gh pr view "$pr" --json labels --jq '.labels[].name')
           case "$KIND" in
             passed) want="" ;;
             mismatch) want=reference-mismatch ;;
@@ -630,12 +637,12 @@ jobs:
           esac
           for label in reference-mismatch not-verified; do
             if [ "$label" = "$want" ]; then
-              gh pr edit "$BRANCH" --add-label "$label"
+              gh pr edit "$pr" --add-label "$label"
             elif grep -qx "$label" <<<"$labels"; then
-              gh pr edit "$BRANCH" --remove-label "$label"
+              gh pr edit "$pr" --remove-label "$label"
             fi
           done
-          echo "url=$(gh pr view "$BRANCH" --json url --jq .url)" >> "$GITHUB_OUTPUT"
+          echo "url=$(gh pr view "$pr" --json url --jq .url)" >> "$GITHUB_OUTPUT"
 
       # A failed verdict or a failed repo check means a human must look before the PR is ready for review.
       - name: Report on the ticket

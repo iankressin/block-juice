@@ -265,6 +265,7 @@ echo "$*" >> "$GH_LOG"
 case "$*" in
   *"/comments"*) cat "$FAKE_COMMENTS" ;;
   *"/compare/"*) echo 1 ;;
+  "pr create"*) echo https://github.com/owner/repo/pull/7 ;;
   "pr view"*"url"*) echo https://github.com/owner/repo/pull/7 ;;
 esac
 """
@@ -343,7 +344,7 @@ def test_publish_finds_a_reference_the_model_changed_whatever_the_work_job_said(
     context.update({f"steps.reference.outputs.{key}": value for key, value in reference.items()})
     run_publish_step("pr", env, context, tmp_path)
     calls = (tmp_path / "gh.log").read_text()
-    assert "pr edit factory/12-sample --add-label reference-mismatch" in calls
+    assert "pr edit 7 --add-label reference-mismatch" in calls
     body = (tmp_path / "publish-temp/pr-body.md").read_text()
     assert f"| Reference check `reference_match` | failed: {reference['detail']} |" in body
     assert "Refs #12" in body and "Closes #12" not in body
@@ -383,7 +384,7 @@ def test_publish_keeps_the_work_verdict_when_the_reference_is_as_scoped(tmp_path
     env, context = publish_run(tmp_path, work)
     assert run_publish_step("reference", env, context, tmp_path) == {}
     run_publish_step("pr", env, context, tmp_path)
-    assert "pr edit factory/12-sample --add-label not-verified" in (tmp_path / "gh.log").read_text()
+    assert "pr edit 7 --add-label not-verified" in (tmp_path / "gh.log").read_text()
     assert "| Reference check `reference_match` | failed: coverage failed: evm-uniswap-v3 not loaded |" in (
         tmp_path / "publish-temp/pr-body.md").read_text()
 

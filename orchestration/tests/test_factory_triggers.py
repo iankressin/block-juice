@@ -68,3 +68,28 @@ def test_the_bug_form_sends_its_ticket_to_the_core_runs_and_the_analysis_form_do
     labels = {path.name: set(yaml.safe_load(path.read_text())["labels"]) for path in FORMS}
     assert "bug" in labels["bug.yml"]
     assert "bug" not in labels["analysis.yml"]
+
+
+BUILDS = [path for path in WORKFLOWS if path.name.endswith("build.yml")]
+
+
+@pytest.mark.parametrize("path", BUILDS, ids=lambda path: path.name)
+def test_a_build_run_takes_only_this_repos_own_pr_for_the_branch(path):
+    """A pull request from a fork can carry the ticket branch's name, so a lookup by name alone could find it."""
+    scripts = "\n".join(step.get("run", "") for job in jobs(path).values() for step in job["steps"])
+    lookups = re.findall(r"gh pr list [^\n]*", scripts)
+    assert len(lookups) == 2, lookups
+    assert all("select(.isCrossRepository | not)" in lookup for lookup in lookups), lookups
+    assert not re.search(r'gh pr (view|edit|ready|merge|close) "\$BRANCH"', scripts), "a PR is named by its branch, not its number"
+
+
+def test_a_bug_ticket_passes_only_when_publishs_own_check_ran_to_its_end():
+    """verify runs the code under test, so its pass counts only beside a finished check in publish."""
+    steps = {step.get("name"): step for step in jobs(REPO / ".github/workflows/factory-core-build.yml")["publish"]["steps"]}
+    ran = "steps.proofcheck.outputs.guards"
+    for name in ("Open or update the draft PR", "Report on the ticket"):
+        status = steps[name]["env"]["STATUS"]
+        assert status == "${{ steps.proofcheck.outputs.status || (" + ran + " && needs.verify.outputs.status) || 'failed' }}", name
+        assert re.search(r'if \[ "\$STATUS" != passed \]; then\s+STATUS=failed', steps[name]["run"]), name
+    assert 'if [ "$KIND" = passed ]; then KIND=not_run; fi' in steps["Open or update the draft PR"]["run"]
+    assert "guards=" in (REPO / ".github/factory/factory.py").read_text()
