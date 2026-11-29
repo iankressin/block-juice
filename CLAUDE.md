@@ -81,4 +81,4 @@ CI (`.github/workflows/ci.yml`) runs the same checks on every pull request. It a
 
 ## Factory runs
 
-Two unattended GitHub Actions runs, scope then build, turn analysis tickets into draft PRs. The labels `scope` and `ready-for-agent` start them. See `docs/agents/factory.md` and `docs/adr/0001-software-factory.md`. A factory run is one turn with no git, no gh and no background jobs. Its prompt in `.github/factory/` wins where it differs from this file.
+Two unattended GitHub Actions runs, scope then build, turn tickets into draft PRs: an analysis ticket into a pipeline, a ticket labelled `bug` into a fix. The labels `scope` and `ready-for-agent` start them. See `docs/agents/factory.md`, `docs/adr/0001-software-factory.md` and `docs/adr/0002-core-tickets.md`. A factory run is one turn with no git, no gh and no background jobs. Its prompt in `.github/factory/` wins where it differs from this file.

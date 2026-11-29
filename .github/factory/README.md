@@ -1,13 +1,16 @@
 # Factory workflows
 
-The code behind [docs/agents/factory.md](../../docs/agents/factory.md): two workflows, their prompts and the glue between them.
+The code behind [docs/agents/factory.md](../../docs/agents/factory.md): four workflows, their prompts and the glue between them. Two take analysis tickets, and two take tickets labelled `bug`.
 
 | File | What it is |
 |---|---|
 | `../workflows/factory-scope.yml` | The scope run. Starts when the repository owner adds `scope`. Posts one scope comment. |
 | `../workflows/factory-build.yml` | The build run. Starts when the repository owner adds `ready-for-agent`. Opens or updates a draft PR. |
-| `scope.md`, `build.md` | The prompts. Model and turn caps are in each workflow's `env`. |
-| `factory.py` | Checks and assembles the scope comment, reads it back, renders the ticket, reads the verdict from the eval answer, masks secrets. Tested in `orchestration/tests/test_factory.py`. |
+| `../workflows/factory-core-scope.yml` | The scope run for a bug ticket. Starts when the repository owner adds `scope` to a ticket labelled `bug`. Posts one scope comment with a failing test. |
+| `../workflows/factory-core-build.yml` | The build run for a bug ticket. Starts when the repository owner adds `ready-for-agent` to a ticket labelled `bug`. Opens or updates a draft PR. |
+| `scope.md`, `build.md`, `core-scope.md`, `core-build.md` | The prompts. Model and turn caps are in each workflow's `env`. |
+| `factory.py` | Checks and assembles the scope comment, reads it back, renders the ticket, reads the verdict from the eval answer, runs a bug's proof and checks the test a build shipped, masks secrets. Tested in `orchestration/tests/test_factory.py`. |
+| `../ISSUE_TEMPLATE/analysis.yml`, `bug.yml` | The forms. Each applies `needs-triage`, and the Bug form `bug` too, which sends its ticket to the core workflows. `orchestration/tests/test_factory_triggers.py` checks that one label starts one run. |
 | `scores.py` | Prints one row per factory run: how it ended, the model's turns and cost, the verdict and the repo checks. Tested in `orchestration/tests/test_factory_scores.py`. |
 
 ## What runs when
@@ -19,13 +22,20 @@ Each job joins a queue per ticket, and a job in progress is never cancelled. A r
 - **Scope run**: `claim` removes `scope`. `work` writes `.factory/issue.md` and `.factory/open-issues.json`, runs the model and uploads `scope.yaml`, `reference.csv` and `comment.md`. `publish` masks the secrets in them, checks them and posts the comment. If the check fails, it posts the check's error and the model's prose for the human, and adds `ready-for-human`. If the masking fails, it posts one line without the prose.
 - **Build run**: `claim` removes `ready-for-agent`. `work` extracts the newest scope comment from the App into the runner's temp folder, copies it to `.factory/` for the model, checks out `factory/<issue>-<slug>`, runs the model, answers over the eval window with `bj answer --eval` as the verdict, runs the repo's checks and saves the model's changes as a patch. `publish` applies the patch to the branch's commit from before the model, commits, pushes and opens the draft PR. It labels the PR `reference-mismatch` when the `reference_match` check ran and failed, or when the reference the model shipped differs from the scope comment, which `publish` reads again and checks with the default branch's glue, and `not-verified` when the answer holds no valid check (the `coverage` check failed because the window is not fully loaded, whose whole detail the PR quotes, the upstream build failed, or `bj answer` wrote no new answer, whose error the PR quotes). It adds `ready-for-human` to the ticket when the verdict or a check failed. When someone pushed to the branch during the run, it does not force the push: it comments and adds `ready-for-human`.
 
+A bug ticket's runs keep the same split, with one more job in the build run:
+
+- **Scope run for a bug**: `claim` removes `scope`. `work` writes `.factory/issue.md` and `.factory/open-issues.json` and runs the model, which writes its test into the checkout and `scope.yaml` and `comment.md` into `.factory/`. A step then saves the files `proof.tests` names as `proof.patch`, and the next puts the checkout back to the base, applies that patch alone and runs the tests: each must fail. `publish` masks the files, checks them and posts the comment only when the check passes and the tests failed on the base. Otherwise it posts the check's error and the model's prose, and adds `ready-for-human`.
+- **Build run for a bug**: `claim` removes `ready-for-agent`. `work` extracts the newest scope comment, stops when it lists an open question, checks out `factory/<issue>-<slug>`, applies the scoped test unless the branch holds it already, runs the model and the repo's checks, and saves the model's changes as a patch. `verify`, on a fresh runner with no App token, no secret and no cache, reads the scope comment again and runs the scoped test twice: on the commit where the branch left the default branch, with the scoped patch applied, where it must fail, and on the branch with the model's patch, where it must pass. `publish` applies the patch, then checks as data that each proof test file is byte for byte the base plus the scoped patch, and that outside `tests_may_change` the branch changed no existing test or shared test helper and neither changed nor added a test settings file. Its check wins over `verify`'s verdict. It labels the PR `proof-failed` when the proof ran and failed, and `not-verified` when no valid proof ran.
+
+`verify` keeps the model's turn away from the proof. It does not stop a patch written to cheat: the code of the base and of the patch runs there as the runner's own user and could forge what the job reports. That job holds nothing to steal, the code under test gets no token and no file that steers the job, and the diff a human reviews is the guard for the rest, as it is for bj's `reference_match` in an analysis ticket's build run. The scope run's own check that the test fails on the base runs in `work`, so the comment names who reports it.
+
 Both upload the transcript, with secrets masked, for seven days. When the model step fails, the error it ended with (a dead key, an empty credit balance, a bad model name) goes into the hand-off comment and the PR body, so nobody has to read the run's logs for it. The build run also uploads `answers/<slug>/`.
 
 `claim` runs only when the repository owner added the label, so a label from anyone else starts no job. The Analysis form applies `needs-triage`, not `scope`, so filing a ticket starts nothing. Read a new ticket, then add `scope` yourself to run it. The model reads comments only from people with write access and from Apps installed on the repo.
 
 ## What the model can reach
 
-The model step holds two secrets in its environment: the model's own credential, which the action needs, and `PORTAL_API_KEY`. A hostile prompt could read either, so both should be keys made for the factory alone, which you can revoke. The model's runner masks secrets in the transcript before upload, but the model can rewrite that code on its runner, so treat the transcript as the one artifact only the model's own mask protects. The PR body is masked by trusted code in `publish`. The patch is applied there and every changed file is searched for each secret and its common encodings (base64, hex, URL); a hit, a binary file, or a change under `.github/`, `.gitattributes` or `.gitmodules` ends the run before any push, with a comment and `ready-for-human`. Two hardenings are left for later: a local proxy that adds the Portal key so the model never sees it, and dropping the runner's `sudo` before the model step.
+A bug ticket's model step holds one secret, the model's own credential, and no MCP tool is allowed to it. An analysis ticket's model step holds two secrets in its environment: the model's own credential, which the action needs, and `PORTAL_API_KEY`. A hostile prompt could read either, so both should be keys made for the factory alone, which you can revoke. The model's runner masks secrets in the transcript before upload, but the model can rewrite that code on its runner, so treat the transcript as the one artifact only the model's own mask protects. The PR body is masked by trusted code in `publish`. The patch is applied there and every changed file is searched for each secret and its common encodings (base64, hex, URL); a hit, a binary file, or a change under `.github/`, `.gitattributes` or `.gitmodules` ends the run before any push, with a comment and `ready-for-human`. Two hardenings are left for later: a local proxy that adds the Portal key so the model never sees it, and dropping the runner's `sudo` before the model step.
 
 ## Secrets
 
@@ -55,6 +65,8 @@ Each run is one turn. The action exits when the model ends it, so nothing that w
 
 The scope run works on the eval window only. There `BASH_MAX_TIMEOUT_MS` ends a command after five minutes, and the model step's `timeout-minutes` ends the step after 45. `publish` checks whatever files the model wrote by then.
 
+A bug ticket's runs load no chain data. One command gets ten minutes in the scope run and 30 in the build run. A proof holds `PROOF_TESTS_MAX` test files at most, and `factory.py proof-run` ends one that runs past `PROOF_TEST_TIMEOUT_S`, so `verify` fits its hour.
+
 ## Dry run
 
 1. Check the glue and the workflows:
@@ -69,9 +81,16 @@ The scope run works on the eval window only. There `BASH_MAX_TIMEOUT_MS` ends a 
 3. Add `ready-for-agent`. Review the draft PR: the comparison table, the factory checks, the files. Read the transcript in the run's artifacts.
 4. Close the PR without merging and delete its `factory/<issue>-<slug>` branch.
 
+For a bug ticket, once:
+
+1. Create the label the build run puts on a PR whose proof failed: `gh label create proof-failed --color b60205 --description "The build run's fix did not pass the scoped test"`.
+2. File a Bug ticket for a bug whose fix is small and known. Add `scope`, then read the scope comment: the test, the cause, and the commit the test failed on.
+3. Add `ready-for-agent`. Review the draft PR: the fix, the Proof row, the guards. Read the `verify` job's log for the two test runs.
+4. Close the PR without merging and delete its branch, or merge it if the fix is right.
+
 ## Run scores
 
-`scores.py` prints one row per finished run, oldest first, so you can see whether a change to the prompts, the skill or the CLI makes runs end better. Run it from the repo root with `gh` logged in:
+`scores.py` reads the two analysis workflows only, so a bug ticket's runs have no row yet. It prints one row per finished run, oldest first, so you can see whether a change to the prompts, the skill or the CLI makes runs end better. Run it from the repo root with `gh` logged in:
 
 ```sh
 uv run --project orchestration python .github/factory/scores.py            # fetch new runs, print a markdown table

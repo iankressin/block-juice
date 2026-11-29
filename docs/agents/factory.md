@@ -1,6 +1,6 @@
 # The factory
 
-How analysis tickets become pipeline PRs without a human at the keyboard. The design is in [docs/adr/0001-software-factory.md](../adr/0001-software-factory.md). This page is the operating contract: the labels, the runs, and the files that cross between them.
+How tickets become PRs without a human at the keyboard: an analysis ticket becomes a pipeline PR, and a bug ticket becomes a fix. The design is in [docs/adr/0001-software-factory.md](../adr/0001-software-factory.md), and [docs/adr/0002-core-tickets.md](../adr/0002-core-tickets.md) adds bug tickets. This page is the operating contract: the labels, the runs, and the files that cross between them.
 
 ## Labels
 
@@ -9,8 +9,10 @@ How analysis tickets become pipeline PRs without a human at the keyboard. The de
 | `scope` | the repository owner, after reading a new ticket or to run scope again | a scope run starts |
 | `ready-for-agent` | the repository owner, after reading the scope comment | a build run starts |
 | `ready-for-human` | a build run that failed, or a human | nothing. A human reads the ticket and the draft PR |
+| `bug` | the Bug form on filing, or the repository owner before `scope` | nothing by itself. It makes the ticket a bug ticket, so `scope` and `ready-for-agent` start the runs under [Bug tickets](#bug-tickets) |
 | `reference-mismatch` | a build run, on the PR | the `reference_match` check ran and the pipeline did not match within tolerance, or the reference the build shipped differs from the scope |
-| `not-verified` | a build run, on the PR | the answer holds no valid `reference_match` check: the `coverage` check failed because the eval window is not fully loaded, the upstream build failed, or `bj answer --eval` wrote no new answer (the PR then quotes bj's error), or `publish` could not check the shipped reference. The pipeline is unproven, not wrong |
+| `not-verified` | a build run, on the PR | the answer holds no valid `reference_match` check: the `coverage` check failed because the eval window is not fully loaded, the upstream build failed, or `bj answer --eval` wrote no new answer (the PR then quotes bj's error), or `publish` could not check the shipped reference. The pipeline is unproven, not wrong. On a bug ticket's PR: no valid proof ran, so the fix is unproven |
+| `proof-failed` | a build run, on a bug ticket's PR | the scoped test does not pass on the branch, the test the build shipped differs from the scope, or the branch changes a test the scope does not list |
 
 Only the repository owner's `scope` and `ready-for-agent` start a run. Anyone can file a ticket, which the form labels `needs-triage`, and the same labels from anyone else start nothing. A run reads the ticket's title and body as they were when the label went on, so after an edit, add the label again.
 
@@ -24,7 +26,7 @@ Never add `scope` or `ready-for-agent` from inside a run. A run that needs a hum
 
 **Build run.** Reads the latest scope comment. Checks out `factory/<issue>-<slug>`, resuming it when it exists. Drives the bj skill to build what the analysis needs, ships the reference as `answers/<slug>/reference.csv` and a `reference` key in `question.yaml`, loads the eval window only, and runs `bj answer <slug> --eval` as its eval loop, three fix attempts at most. The eval window is a day or a few thousand blocks whatever the ticket asks for, small enough to load through the public Portal in minutes; the ticket's full window runs on the operator's warehouse after the merge. A scan that does not shrink with the window, such as pool discovery from a token's first pool, is the exception the scope comment must call out. Opens or updates a draft PR. On a failed verdict the PR gets `reference-mismatch`, or `not-verified` when the answer holds no valid check, and the ticket gets `ready-for-human`. The run never merges and never marks the PR ready for review.
 
-Both run on GitHub Actions as the factory's GitHub App. The workflows are `.github/workflows/factory-scope.yml` and `factory-build.yml`; the prompts and glue are under `.github/factory/`.
+Both run on GitHub Actions as the factory's GitHub App. The workflows are `.github/workflows/factory-scope.yml` and `factory-build.yml`; the prompts and glue are under `.github/factory/`. A ticket labelled `bug` goes to `factory-core-scope.yml` and `factory-core-build.yml` instead, so one label starts one run.
 
 ## The scope comment
 
@@ -42,6 +44,42 @@ To change the reference, edit the ticket or reply, then add `scope` again. The n
 - Verdict: the verdict step builds what the analysis reads from the committed code, deletes the model's eval `answer.json`, runs `bj answer <slug> --eval` and reads `reference_match` from the new file. That step runs on the model's runner, so the model can reach its result; a human's review of the PR is the guard for it. Then `publish`, on a runner the model never touched, reads the scope comment again with the default branch's glue and compares it with the `answers/<slug>/reference.csv` and `reference` key that the patch ships. A changed row, header, key, value column or tolerance is a mismatch, whatever bj found; the rows may come in any order. A stale or missing answer, a failed `coverage` check, a missing check or a failed upstream build is `not-verified`. With no answer, the PR quotes the error bj ended with; with a failed `coverage` check, the check's whole detail, made one line of 500 characters at most.
 - CI builds no reference: the check needs chain data, and CI holds none.
 
+## Bug tickets
+
+A bug ticket is a ticket labelled `bug`. The Bug form sets the label. On a ticket written by hand, add `bug` first and `scope` after it: the label event that starts a run carries the ticket's labels as they were at that moment.
+
+The human does what they do for an analysis ticket: add `scope`, read the scope comment, add `ready-for-agent`, review the draft PR, merge. What differs is what the build run must match. An analysis has a reference from an oracle. A bug has a **proof**: one failing test, which the scope run writes and the human reads.
+
+**Scope run.** Reads the ticket and the code. Reproduces the bug as a test that fails because of the bug, and names the cause. Changes nothing but the test files. The workflow saves those files as a patch, puts the checkout back to the base with the patch alone, and runs them: each must fail. That check runs on the runner the model worked on, so the comment says who reports it, and the build run proves it again. Then it posts one scope comment. When the run cannot reproduce the bug, or the test passes on the base, it posts what it tried and the ticket gets `ready-for-human`. It writes nothing in the repo.
+
+**Build run.** Reads the latest scope comment and stops when it lists an open question. Checks out `factory/<issue>-<slug>`, resuming it when it exists, and puts the scoped test on it. Fixes the bug, three fix attempts at most, and runs the checks of each layer it changed. Opens or updates a draft PR. On a failed proof the PR gets `proof-failed`, or `not-verified` when no valid proof ran, and the ticket gets `ready-for-human`. The run never merges and never marks the PR ready for review.
+
+### The scope comment of a bug ticket
+
+It starts with the same marker, `<!-- factory:scope -->`, then prose for the human and the commit the test failed on, then a fenced `yaml` block and a fenced `diff` block.
+
+The `yaml` block carries `slug`, `kind` (`bug`), `summary`, `cause`, `proof.tests` (the test files the patch adds or changes, four at most), `files` (where a fix should go: a guide, not a fence), `tests_may_change` (existing tests, test helpers or test settings the fix must change, such as a test that asserts the bug), `open_questions` and `duplicates` (issue numbers). The `diff` block is the proof as a git patch. It touches the files in `proof.tests` and nothing else, by git's own reading of it. The prose may hold no HTML comment and no open code fence, and the comment must read back as the files that were checked, so the prose can neither hide the test from the human nor change what the build run reads.
+
+A proof test file sits where CI runs it: `*.test.ts` under `ingestion/lib/src/`, or directly in `ingestion/sources/<package>/src/`, or `orchestration/tests/test_*.py`. A bug that only a dbt model shows has no such place yet, so the scope run hands it to a human.
+
+To change the test, edit the ticket or reply, then add `scope` again. The newest scope comment wins.
+
+### The proof
+
+The verdict passes only when all three hold:
+
+- **The scoped test fails on the branch's base and passes on the branch.** The `verify` job runs it on a fresh runner with no token that can write and no secret. The base is the commit where the branch left the default branch, with the scoped patch applied. The branch is what `publish` will push. The job reads the scope comment again, so the test it runs is the one the human approved.
+- **Each file in `proof.tests` ships byte for byte.** `publish` compares the file on the branch with the base plus the scoped patch, as data. So a build run cannot edit the test it must pass, and puts its own tests in other files.
+- **No existing test changes, apart from those in `tests_may_change`.** The same holds for a helper tests share (`*.fixture.ts`) and for a file that only says how tests run (`conftest.py`, `pytest.ini`, `tox.ini`, `setup.cfg`, `.npmrc`, `.pnpmfile.cjs`), and such a settings file may not be added either. `publish` lists what the branch changed since its base. With none of these changed, CI's TypeScript and Python tests on the PR are the base's tests on the branch's code.
+
+A test that does not pass on the branch, a shipped test that differs, or a changed test the scope does not list is `proof-failed`. A scoped test that does not fail on the base, a test file pytest could not collect, a patch that no longer applies, a failed install, or a check that could not run is `not-verified`. `publish`'s own checks win over what `verify` reported.
+
+The PR body names each guard the branch adds, changes or deletes: a test in `tests_may_change`, `transformation/planted_bugs.py`, a `CLAUDE.md`, a file under `.claude/skills/`, a `package.json`, a `tsconfig`, `pnpm-workspace.yaml`, `mise.toml`, `orchestration/pyproject.toml`, `transformation/dbt_project.yml` or a yml under `transformation/models/`. dbt keeps a model's unit tests in that yml. Read each one. The list covers the usual ways to change what a check checks, not every way.
+
+The proof shows that the test went from failing to passing. It does not show that the test is the right one: reading it in the scope comment is the human's part.
+
+`verify` keeps the model's turn away from the proof, since the model never touched that runner. It does not stop a patch written to cheat: the code of the base and of the patch runs there as the runner's own user, and could forge what the job reports. The diff a human reviews is the guard for that.
+
 ## What a human does
 
 1. File an Analysis ticket through the form, or read one someone else filed. Say why you want it and what counts. Add `scope`.
@@ -50,6 +88,14 @@ To change the reference, edit the ticket or reply, then add `scope` again. The n
 4. Review the draft PR. To have the agent address review comments, comment on the ticket and add `ready-for-agent` again. To fix by hand, push to the branch.
 5. Merge. Run the full window on your own warehouse with `bj answer`.
 
+For a bug ticket:
+
+1. File it through the Bug form, or read one someone else filed. Add `scope`.
+2. Read the scope comment. Check that the test states the bug, that it fails for that reason, and that each test in `tests_may_change` does assert the wrong behaviour. Answer any open question on the ticket. Edit and relabel `scope` until it is right.
+3. Add `ready-for-agent`.
+4. Review the draft PR: the fix, the proof row, and each guard the PR body names. To have the agent address review comments, comment on the ticket and add `ready-for-agent` again. To fix by hand, push to the branch, and leave the files in `proof.tests` as they are.
+5. Merge.
+
 ## Secrets and setup
 
-Repository secrets: `FACTORY_APP_CLIENT_ID`, `FACTORY_APP_PRIVATE_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `DUNE_API_KEY`, `EVM_RPC_URL`, `PORTAL_API_KEY`, and `PORTAL_HOST` when the build run should read a Portal other than the public one. The App is installed on this repo only, with issues, pull requests and contents read and write, and metadata read. `.github/factory/README.md` has the dry-run procedure.
+Repository secrets: `FACTORY_APP_CLIENT_ID`, `FACTORY_APP_PRIVATE_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `DUNE_API_KEY`, `EVM_RPC_URL`, `PORTAL_API_KEY`, and `PORTAL_HOST` when the build run should read a Portal other than the public one. A bug ticket's runs use only the App's two secrets and `CLAUDE_CODE_OAUTH_TOKEN`, and need the `proof-failed` label to exist. The App is installed on this repo only, with issues, pull requests and contents read and write, and metadata read. `.github/factory/README.md` has the dry-run procedure.
