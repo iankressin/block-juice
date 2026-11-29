@@ -725,7 +725,9 @@ def results_file(path, results):
         ({}, {PROOF_TEST: "passed"}, f"status=failed\nkind=not_run\ndetail=the scoped test must fail on the base, but {PROOF_TEST} did not run\n"),
         ({PROOF_TEST: "failed"}, {PROOF_TEST: "failed"}, f"status=failed\nkind=mismatch\ndetail=the scoped test must pass on the branch, but {PROOF_TEST} failed\n"),
         ({PROOF_TEST: "failed"}, {PROOF_TEST: "missing"}, f"status=failed\nkind=mismatch\ndetail=the scoped test must pass on the branch, but {PROOF_TEST} is missing\n"),
-        ({PROOF_TEST: "failed"}, {}, f"status=failed\nkind=mismatch\ndetail=the scoped test must pass on the branch, but {PROOF_TEST} did not run\n"),
+        ({PROOF_TEST: "failed"}, {}, f"status=failed\nkind=not_run\ndetail=the scoped test could not run on the branch: {PROOF_TEST} did not run\n"),
+        ({PROOF_TEST: "failed"}, {PROOF_TEST: "error"}, f"status=failed\nkind=not_run\ndetail=the scoped test could not run on the branch: {PROOF_TEST} could not run\n"),
+        ({PROOF_TEST: "failed"}, {PROOF_TEST: "timeout"}, f"status=failed\nkind=not_run\ndetail=the scoped test could not run on the branch: {PROOF_TEST} ran past 300 s\n"),
         ({PROOF_TEST: "failed"}, None, "status=passed\nkind=passed\ndetail=1 scoped test file(s) fail on the base\n"),
         ({PROOF_TEST: "passed"}, None, f"status=failed\nkind=not_run\ndetail=the scoped test must fail on the base, but {PROOF_TEST} passed\n"),
     ],
@@ -873,6 +875,9 @@ def test_reads_back_refuses_a_comment_whose_blocks_differ_from_the_checked_files
         (CORE_PROSE + "\n<!-- the rest is hidden\n", "holds an HTML comment, which could hide the test from the reader"),
         (CORE_PROSE + "\n```\nAssertionError: B != a\n", "leaves a code fence open"),
         (CORE_PROSE + "\n~~~\nAssertionError: B != a\n", "leaves a code fence open"),
+        (CORE_PROSE + "\n````text\nAssertionError: B != a\n```\n", "leaves a code fence open"),
+        (CORE_PROSE + "\n```\nAssertionError: B != a\n~~~\n", "leaves a code fence open"),
+        (CORE_PROSE + "\n```\nAssertionError: B != a\n``` not a close\n", "leaves a code fence open"),
     ],
 )
 def test_prose_that_could_hide_the_test_from_the_reader_posts_no_comment(tmp_path, capsys, prose, error):
@@ -880,6 +885,38 @@ def test_prose_that_could_hide_the_test_from_the_reader_posts_no_comment(tmp_pat
     out, err = capsys.readouterr()
     assert out == ""
     assert error in err
+
+
+def test_a_mixed_proof_is_a_mismatch_when_one_file_fails_on_the_branch_whatever_the_other_did(tmp_path, capsys):
+    other = "orchestration/tests/test_order.py"
+    patch = PROOF_PATCH + f"diff --git a/{other} b/{other}\nnew file mode 100644\n--- /dev/null\n+++ b/{other}\n@@ -0,0 +1 @@\n+def test_order(): pass\n"
+    scope = core_scope_output(tmp_path / "scope", scope=CORE_SCOPE.replace(f"[{PROOF_TEST}]", f"[{PROOF_TEST}, {other}]"), patch=patch)
+    red = results_file(tmp_path / "red.tsv", {PROOF_TEST: "failed", other: "failed"})
+    green = results_file(tmp_path / "green.tsv", {PROOF_TEST: "error", other: "failed"})
+    assert factory.main(["proof-verdict", str(scope), str(red), str(green)]) == 0
+    assert capsys.readouterr().out == f"status=failed\nkind=mismatch\ndetail=the scoped test must pass on the branch, but {other} failed\n"
+
+
+def test_git_lists_a_patchs_files_the_same_from_any_folder(monkeypatch):
+    # Inside a repository git lists only the files under the folder it runs in, and CI runs these tests from orchestration/.
+    monkeypatch.chdir(Path(__file__).resolve().parent)
+    assert factory.patch_paths(PROOF_PATCH + PLAIN_SECTION) == [PROOF_TEST, "orchestration/pipeline/m.py"]
+
+
+@pytest.mark.parametrize(
+    ("text", "left_open"),
+    [
+        ("```\nx\n```\n", False),
+        ("````text\n```\nx\n````\n", False),
+        ("````text\nx\n```\n", True),
+        ("~~~\nx\n~~~~\n", False),
+        ("Use ```inline``` code.\n", False),
+        ("    ```\n", False),
+        ("```\n", True),
+    ],
+)
+def test_a_fence_is_open_until_a_line_of_its_own_kind_and_length_closes_it(text, left_open):
+    assert factory.open_fence(text) is left_open
 
 
 def test_prose_may_quote_the_failure_in_a_closed_fence(tmp_path, capsys):

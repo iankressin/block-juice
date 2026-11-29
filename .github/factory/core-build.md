@@ -35,7 +35,7 @@ This run is one turn, and nobody reads your messages. When you end the turn the 
 
 ## Do
 
-1. Run the scoped test and read its failure: `pnpm -C <package folder> exec tsx --test src/<file>.test.ts`, or `uv run --project orchestration pytest orchestration/tests/<file>.py`. If it already passes on this checkout, the bug is gone or the test is stale. Stop (below).
+1. Run the scoped test and read its failure: `pnpm -C <package folder> exec tsx --test src/<file>.test.ts`, or `uv run --project orchestration pytest orchestration/tests/<file>.py`. On a new branch it must fail: if it passes there, the bug is gone or the test is stale, so stop (below). On a branch that holds an earlier run's work, which `.factory/issue.md` shows with a "Review of PR" section, it may pass already. Then address the review, and keep it passing.
 2. Read the code `cause` names and confirm the cause for yourself. Fix the cause, not the symptom the test happens to check: a fix shaped to one input fails the next one.
 3. Change what the fix needs and nothing more. Don't refactor nearby code, rename things or add options. Match the file you are in.
 4. Where the test's file leaves a case near the bug unchecked, add a test for it in another file, and watch it fail without your fix.
@@ -58,4 +58,4 @@ This run is one turn, and nobody reads your messages. When you end the turn the 
 
 ## Stop
 
-Stop when the scoped test passes, the layer checks pass and `result.md` is written. Stop too after the third fix attempt, or when a blocker needs a human: the scoped test already passes, the test cannot pass unchanged, the fix needs a change under `.github/`, or the right fix is a design choice the scope did not settle. Then write `result.md` with what you changed, what failed and what the human must decide.
+Stop when the scoped test passes, the layer checks pass and `result.md` is written. Stop too after the third fix attempt, or when a blocker needs a human: the scoped test already passes on a new branch, the test cannot pass unchanged, the fix needs a change under `.github/`, or the right fix is a design choice the scope did not settle. Then write `result.md` with what you changed, what failed and what the human must decide.

@@ -17,6 +17,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
@@ -539,8 +540,18 @@ CORE_SCHEMA: dict[str, Any] = {
 def patch_paths(patch: str) -> list[str]:
     """The files git would touch if it applied the patch, by git's own reading. git also applies a plain
     `---`/`+++` section that has no `diff --git` header, so a list read from those headers can miss a file."""
+    # Inside a repository git lists only the files under the folder it runs in. So it runs in an empty
+    # folder, and is kept from finding a repository above that one.
     try:
-        done = subprocess.run(["git", "apply", "--numstat", "-z", "-"], input=patch.encode(), capture_output=True, timeout=GIT_TIMEOUT_S)
+        with tempfile.TemporaryDirectory() as empty:
+            done = subprocess.run(
+                ["git", "apply", "--numstat", "-z", "-"],
+                input=patch.encode(),
+                capture_output=True,
+                timeout=GIT_TIMEOUT_S,
+                cwd=empty,
+                env={**os.environ, "GIT_CEILING_DIRECTORIES": str(Path(empty).parent)},
+            )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise Invalid(f"could not run git apply --numstat: {error}") from None
     if done.returncode != 0:
@@ -648,7 +659,9 @@ def proof_verdict(tests: list[str], red: dict[str, str], green: dict[str, str] |
     """The kind of verdict and its detail, from how a proof's test files ended on the base (`red`) and on the
     branch (`green`). `passed` only when every file failed on the base and passed on the branch. `not_run`
     when one did not fail on the base: a test that passes before the fix proves nothing about it. `mismatch`
-    when one does not pass on the branch. Without `green` this is the scope run's half, the base alone."""
+    when one fails or is missing on the branch. `not_run` again when one could not run there, by an error, a
+    timeout or no result: that leaves the fix unproven, not wrong. Without `green` this is the scope run's
+    half, the base alone."""
 
     def others(results: dict[str, str], want: str) -> list[str]:
         return [f"{test} {ENDED.get(results.get(test, ''), 'did not run')}" for test in tests if results.get(test) != want]
@@ -658,9 +671,12 @@ def proof_verdict(tests: list[str], red: dict[str, str], green: dict[str, str] |
         return "not_run", "the scoped test must fail on the base, but " + ", ".join(not_red)
     if green is None:
         return "passed", f"{len(tests)} scoped test file(s) fail on the base"
-    not_green = others(green, "passed")
-    if not_green:
-        return "mismatch", "the scoped test must pass on the branch, but " + ", ".join(not_green)
+    wrong = [f"{test} {ENDED[green[test]]}" for test in tests if green.get(test) in ("failed", "missing")]
+    if wrong:
+        return "mismatch", "the scoped test must pass on the branch, but " + ", ".join(wrong)
+    unknown = others(green, "passed")
+    if unknown:
+        return "not_run", "the scoped test could not run on the branch: " + ", ".join(unknown)
     return "passed", f"{len(tests)} scoped test file(s) fail on the base and pass on the branch"
 
 
@@ -742,6 +758,27 @@ def check(scope_yaml: str, reference_csv: str) -> dict:
     if errors:
         raise Invalid("the scope breaks the contract:\n" + "\n".join(f"- {e}" for e in errors))
     return scope
+
+
+FENCE_LINE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def open_fence(text: str) -> bool:
+    """Whether the text ends inside a fenced code block, as GitHub reads fences: a block closes only on a line
+    of the same character, at least as long as the one that opened it, with nothing after it."""
+    opened = None
+    for line in text.splitlines():
+        match = FENCE_LINE.match(line)
+        if not match:
+            continue
+        run, rest = match.groups()
+        if opened is None:
+            # A backtick in the rest of the line makes it inline code, not the start of a block.
+            if run[0] != "`" or "`" not in rest:
+                opened = run
+        elif run[0] == opened[0] and len(run) >= len(opened) and not rest.strip():
+            opened = None
+    return opened is not None
 
 
 def reads_back(comment: str, second: str, scope_yaml: str, block: str) -> None:
@@ -840,7 +877,7 @@ def core_comment_command(folder: Path, base: str) -> str:
     # drops everything after an open HTML comment, and an open fence turns what follows into its own text.
     if "<!--" in prose:
         raise Invalid(f"{folder / 'comment.md'} holds an HTML comment, which could hide the test from the reader")
-    if sum(1 for line in prose.splitlines() if line.lstrip().startswith(("```", "~~~"))) % 2:
+    if open_fence(prose):
         raise Invalid(f"{folder / 'comment.md'} leaves a code fence open")
     comment = core_scope_comment(prose, scope_yaml, proof_patch, base)
     reads_back(comment, "diff", scope_yaml, proof_patch)

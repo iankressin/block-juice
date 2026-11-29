@@ -80,6 +80,7 @@ def test_a_build_run_takes_only_this_repos_own_pr_for_the_branch(path):
     lookups = re.findall(r"gh pr list [^\n]*", scripts)
     assert len(lookups) == 2, lookups
     assert all("select(.isCrossRepository | not)" in lookup for lookup in lookups), lookups
+    assert all('--base "$BASE"' in lookup for lookup in lookups), "a PR into another branch could be taken for the ticket's"
     assert not re.search(r'gh pr (view|edit|ready|merge|close) "\$BRANCH"', scripts), "a PR is named by its branch, not its number"
 
 
@@ -87,9 +88,26 @@ def test_a_bug_ticket_passes_only_when_publishs_own_check_ran_to_its_end():
     """verify runs the code under test, so its pass counts only beside a finished check in publish."""
     steps = {step.get("name"): step for step in jobs(REPO / ".github/workflows/factory-core-build.yml")["publish"]["steps"]}
     ran = "steps.proofcheck.outputs.guards"
-    for name in ("Open or update the draft PR", "Report on the ticket"):
-        status = steps[name]["env"]["STATUS"]
-        assert status == "${{ steps.proofcheck.outputs.status || (" + ran + " && needs.verify.outputs.status) || 'failed' }}", name
-        assert re.search(r'if \[ "\$STATUS" != passed \]; then\s+STATUS=failed', steps[name]["run"]), name
-    assert 'if [ "$KIND" = passed ]; then KIND=not_run; fi' in steps["Open or update the draft PR"]["run"]
+    pr = steps["Open or update the draft PR"]
+    assert pr["env"]["STATUS"] == "${{ steps.proofcheck.outputs.status || (" + ran + " && needs.verify.outputs.status) || 'failed' }}"
+    assert re.search(r'if \[ "\$STATUS" != passed \]; then\s+STATUS=failed', pr["run"])
+    assert 'if [ "$KIND" = passed ]; then KIND=not_run; fi' in pr["run"]
+    # The ticket hears what the PR step settled on, never a verdict of its own making.
+    assert steps["Report on the ticket"]["env"]["STATUS"] == "${{ steps.pr.outputs.status }}"
+
+
+def test_a_bug_tickets_proof_is_of_the_commit_the_run_pushed():
+    steps = {step.get("name"): step for step in jobs(REPO / ".github/workflows/factory-core-build.yml")["publish"]["steps"]}
+    assert 'echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"' in steps["Commit and push"]["run"]
+    pr = steps["Open or update the draft PR"]
+    assert pr["env"]["PUSHED"] == "${{ steps.push.outputs.sha }}"
+    assert 'if [ "$head" != "$PUSHED" ]; then' in pr["run"]
+
+
+def test_a_secret_the_work_job_masked_still_stops_the_push():
+    workflow = jobs(REPO / ".github/workflows/factory-core-build.yml")
+    assert workflow["work"]["outputs"]["leaked"] == "${{ steps.transcript.outputs.leaked }}"
+    mask = next(step for step in workflow["publish"]["steps"] if step.get("name") == "Mask secrets in the PR body")
+    assert mask["env"]["WORK_LEAKED"] == "${{ needs.work.outputs.leaked }}"
+    assert 'if [ "$WORK_LEAKED" = true ]; then' in mask["run"]
     assert "guards=" in (REPO / ".github/factory/factory.py").read_text()

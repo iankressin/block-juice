@@ -100,6 +100,7 @@ jobs:
       branch: ${{ steps.scope.outputs.branch }}
       base_sha: ${{ steps.branch.outputs.base_sha }}
       proof_applies: ${{ steps.proof.outputs.applies }}
+      leaked: ${{ steps.transcript.outputs.leaked }}
       typecheck: ${{ steps.typecheck.outcome }}
       package_tests: ${{ steps.package_tests.outcome }}
       dbt_parse: ${{ steps.dbt_parse.outcome }}
@@ -193,11 +194,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.scope.outputs.branch }}
+          BASE: ${{ github.event.repository.default_branch }}
           FACTORY: ${{ steps.glue.outputs.dir }}
         run: |
           raw="$RUNNER_TEMP/raw"
-          # This repo's own PR for the branch: a pull request from a fork can carry the same branch name.
-          pr=$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
+          # This repo's own PR from the branch into the default branch: a pull request from a fork can carry the
+          # same branch name, and so can one into another branch.
+          pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
           if [ -n "$pr" ]; then
             gh api "repos/$GH_REPO/pulls/$pr" > "$raw/pull.json"
             gh api --paginate --slurp "repos/$GH_REPO/pulls/$pr/reviews" > "$raw/reviews.json"
@@ -324,8 +327,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/transcript" "$RUNNER_TEMP/out"
           if [ -d ~/.claude/projects ]; then cp -R ~/.claude/projects/. "$RUNNER_TEMP/transcript/"; fi
           if [ -f "$EXECUTION_FILE" ]; then cp "$EXECUTION_FILE" "$RUNNER_TEMP/transcript/"; fi
+          if [ -f "$RUNNER_TEMP/out/changes.patch" ]; then cp "$RUNNER_TEMP/out/changes.patch" "$RUNNER_TEMP/changes.raw"; fi
           uv run --project orchestration python "$FACTORY/factory.py" scrub "$RUNNER_TEMP/transcript" CLAUDE_CODE_OAUTH_TOKEN
           uv run --project orchestration python "$FACTORY/factory.py" scrub "$RUNNER_TEMP/out" CLAUDE_CODE_OAUTH_TOKEN
+          # This mask hides a credential in the model's changes from the artifact, and so from publish's own
+          # search for one. The finding crosses as an output, so publish still refuses the push.
+          if [ -f "$RUNNER_TEMP/changes.raw" ] && ! cmp -s "$RUNNER_TEMP/changes.raw" "$RUNNER_TEMP/out/changes.patch"; then
+            echo "leaked=true" >> "$GITHUB_OUTPUT"
+          fi
+          rm -f "$RUNNER_TEMP/changes.raw"
 
       # Only after the mask above ended well: a failed mask must not publish what it was meant to hide.
       - uses: actions/upload-artifact@v4
@@ -522,6 +532,7 @@ jobs:
         if: needs.work.result == 'success'
         env:
           GLUE: ${{ steps.glue.outputs.dir }}
+          WORK_LEAKED: ${{ needs.work.outputs.leaked }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
           # The mask runs whatever the artifact holds; a missing patch must not skip it.
@@ -530,6 +541,12 @@ jobs:
           if [ -f "$RUNNER_TEMP/changes.before" ] && ! cmp -s "$RUNNER_TEMP/changes.before" "$RUNNER_TEMP/out/changes.patch"; then
             echo "leaked=true" >> "$GITHUB_OUTPUT"
             echo "::error::the model's changes contain a secret, so nothing is pushed"
+            exit 1
+          fi
+          # The work job masks the patch before it uploads it, so a secret it found there is gone by now.
+          if [ "$WORK_LEAKED" = true ]; then
+            echo "leaked=true" >> "$GITHUB_OUTPUT"
+            echo "::error::the work job found a secret in the model's changes, so nothing is pushed"
             exit 1
           fi
 
@@ -615,6 +632,7 @@ jobs:
             git -c core.hooksPath=/dev/null -c user.name="$BOT" -c user.email="$bot_id+$BOT@users.noreply.github.com" \
               commit --no-verify -q -m "factory: fix #$ISSUE $SLUG" -m "Co-Authored-By: Claude <noreply@anthropic.com>"
           fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           # The token travels in a header, as actions/checkout sends it, never in the URL git prints.
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
           push_exit=0
@@ -628,7 +646,9 @@ jobs:
 
       # publish's own check wins over verify's verdict. verify's verdict counts only when that check ran to
       # its end, which its `guards` line shows, and a verify job that did not report leaves the fix unproven.
-      # verify ran the code under test, so its words are flattened before they reach the PR body.
+      # verify ran the code under test, so its words are flattened before they reach the PR body. The proof is
+      # of the commit this run pushed, so a branch that has moved since holds code nobody proved. The step's
+      # own status and detail are what the ticket hears.
       - name: Open or update the draft PR
         id: pr
         if: needs.work.result == 'success'
@@ -639,6 +659,7 @@ jobs:
           KIND: ${{ steps.proofcheck.outputs.kind || (steps.proofcheck.outputs.guards && needs.verify.outputs.kind) || 'not_run' }}
           DETAIL: ${{ steps.proofcheck.outputs.detail || (steps.proofcheck.outputs.guards && needs.verify.outputs.detail) || 'the proof was not checked in full' }}
           GUARDS: ${{ steps.proofcheck.outputs.guards || 'not checked' }}
+          PUSHED: ${{ steps.push.outputs.sha }}
           TYPECHECK: ${{ needs.work.outputs.typecheck }}
           PACKAGE_TESTS: ${{ needs.work.outputs.package_tests }}
           DBT_PARSE: ${{ needs.work.outputs.dbt_parse }}
@@ -649,6 +670,16 @@ jobs:
             if [ "$KIND" = passed ]; then KIND=not_run; fi
           fi
           DETAIL=$(printf '%s' "$DETAIL" | tr '\n\r|' '   ' | cut -c 1-500)
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/$BRANCH" --jq .object.sha)
+          if [ "$head" != "$PUSHED" ]; then
+            STATUS=failed
+            KIND=not_run
+            DETAIL="the branch moved after this run pushed ${PUSHED:0:7}, so its head is not the commit the proof ran on"
+          fi
+          {
+            echo "status=$STATUS"
+            echo "detail=$DETAIL"
+          } >> "$GITHUB_OUTPUT"
           body="$RUNNER_TEMP/pr-body.md"
           {
             if [ -s "$RUNNER_TEMP/out/result.md" ]; then cat "$RUNNER_TEMP/out/result.md"; else echo "The build run wrote no result.md. See the run."; fi
@@ -658,7 +689,7 @@ jobs:
             echo "| Check | Result |"
             echo "|---|---|"
             echo "| Model step | $(tr '\n' ' ' < "$RUNNER_TEMP/out/model.txt" 2>/dev/null || echo unknown) |"
-            echo "| Proof | $STATUS: $DETAIL |"
+            echo "| Proof, of \`${PUSHED:0:7}\` | $STATUS: $DETAIL |"
             echo "| Guards the branch changes | $GUARDS |"
             echo "| \`pnpm typecheck\` | $TYPECHECK |"
             echo "| Package tests | $PACKAGE_TESTS |"
@@ -669,9 +700,9 @@ jobs:
             echo
             echo "Build run: $RUN_URL"
           } > "$body"
-          # This repo's own PR for the branch: a pull request from a fork can carry the same branch name, so
-          # every call below names the PR by its number.
-          pr=$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
+          # This repo's own PR from the branch into the default branch: a pull request from a fork can carry the
+          # same branch name, and so can one into another branch. Every call below names the PR by its number.
+          pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
           if [ -n "$pr" ]; then
             gh pr edit "$pr" --body-file "$body"
           elif [ "$(gh api "repos/$GH_REPO/compare/$BASE...$BRANCH" --jq .ahead_by)" = 0 ]; then
@@ -706,13 +737,11 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           PR_URL: ${{ steps.pr.outputs.url }}
-          STATUS: ${{ steps.proofcheck.outputs.status || (steps.proofcheck.outputs.guards && needs.verify.outputs.status) || 'failed' }}
-          DETAIL: ${{ steps.proofcheck.outputs.detail || (steps.proofcheck.outputs.guards && needs.verify.outputs.detail) || 'the proof was not checked in full' }}
+          STATUS: ${{ steps.pr.outputs.status }}
+          DETAIL: ${{ steps.pr.outputs.detail }}
           NOTHING: ${{ steps.pr.outputs.nothing }}
           CHECKS: ${{ needs.work.outputs.typecheck }} ${{ needs.work.outputs.package_tests }} ${{ needs.work.outputs.dbt_parse }} ${{ needs.work.outputs.pytest }}
         run: |
-          if [ "$STATUS" != passed ]; then STATUS=failed; fi
-          DETAIL=$(printf '%s' "$DETAIL" | tr '\n\r|' '   ' | cut -c 1-500)
           checks="repo checks passed"
           if [ "$CHECKS" != "success success success success" ]; then checks="a repo check failed"; fi
           model=""

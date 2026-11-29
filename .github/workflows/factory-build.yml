@@ -175,11 +175,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.scope.outputs.branch }}
+          BASE: ${{ github.event.repository.default_branch }}
           FACTORY: ${{ steps.glue.outputs.dir }}
         run: |
           raw="$RUNNER_TEMP/raw"
-          # This repo's own PR for the branch: a pull request from a fork can carry the same branch name.
-          pr=$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
+          # This repo's own PR from the branch into the default branch: a pull request from a fork can carry the
+          # same branch name, and so can one into another branch.
+          pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
           if [ -n "$pr" ]; then
             gh api "repos/$GH_REPO/pulls/$pr" > "$raw/pull.json"
             gh api --paginate --slurp "repos/$GH_REPO/pulls/$pr/reviews" > "$raw/reviews.json"
@@ -613,9 +615,9 @@ jobs:
             echo
             echo "Build run: $RUN_URL"
           } > "$body"
-          # This repo's own PR for the branch: a pull request from a fork can carry the same branch name, so
-          # every call below names the PR by its number.
-          pr=$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
+          # This repo's own PR from the branch into the default branch: a pull request from a fork can carry the
+          # same branch name, and so can one into another branch. Every call below names the PR by its number.
+          pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
           if [ -n "$pr" ]; then
             gh pr edit "$pr" --body-file "$body"
           elif [ "$(gh api "repos/$GH_REPO/compare/$BASE...$BRANCH" --jq .ahead_by)" = 0 ]; then
