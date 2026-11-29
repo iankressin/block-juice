@@ -785,6 +785,12 @@ def test_an_existing_test_the_scope_does_not_list_must_not_change(tmp_path, caps
         ("A", "orchestration/pytest.ini"),
         ("A", "orchestration/conftest.py"),
         ("A", "ingestion/.npmrc"),
+        ("A", "orchestration/tests/pyproject.toml"),
+        ("A", "pyproject.toml"),
+        ("A", "orchestration/pipeline/pyproject.toml"),
+        ("A", "orchestration/pytest.toml"),
+        ("A", "orchestration/tests/pipeline.py"),
+        ("A", "orchestration/tests/data/rows.json"),
         ("M", "ingestion/lib/src/warehouse/pglite.fixture.ts"),
         ("D", "transformation/tests/assert_positive.sql"),
     ],
@@ -809,6 +815,9 @@ def test_the_guards_a_branch_touches_with_leave_are_named_for_the_reviewer(tmp_p
         ("M", "transformation/models/marts/dex/_dex__models.yml"),
         ("M", "ingestion/lib/src/source.ts"),
         ("A", "ingestion/lib/src/more.test.ts"),
+        ("A", "ingestion/lib/src/more.fixture.ts"),
+        ("A", "orchestration/tests/test_more.py"),
+        ("A", "transformation/tests/assert_more.sql"),
     ]
     code, out = proof_check(tmp_path, capsys, changes=changes, scope=scope)
     assert code == 0

@@ -17,7 +17,7 @@ The scoped test is already in this checkout, in the files `proof.tests` names. T
 
 - The scoped test fails on the branch's base and passes on your branch.
 - Each file in `proof.tests` is byte for byte what the scope made it. Never edit one, not to add a test of your own, not to fix a typo. Put your own tests in another file.
-- No existing test file changes, apart from those in `tests_may_change`. Change those only where they assert the bug. A helper tests share (`*.fixture.ts`) counts as a test, and so does a file that says how tests run (`conftest.py`, `pytest.ini`, `tox.ini`, `setup.cfg`, `.npmrc`, `.pnpmfile.cjs`): never add one or change one the scope does not list.
+- No existing test file changes, apart from those in `tests_may_change`. Change those only where they assert the bug. A helper tests share (`*.fixture.ts`) counts as a test, and so does a file that says how tests run (`conftest.py`, `pytest.ini`, `tox.ini`, `setup.cfg`, `.npmrc`, `.pnpmfile.cjs`): never add one or change one the scope does not list. A new file under `orchestration/tests/` must be a `test_*.py`, and add no `pyproject.toml` anywhere.
 
 A scoped test you cannot pass without changing it is a finding, not a problem to work around. Stop (below) and say why.
 

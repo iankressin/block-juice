@@ -474,7 +474,12 @@ PROOF_TEST = re.compile(
 TEST_PATH = re.compile(r"^(?:ingestion/.*\.(?:test|fixture)\.ts|orchestration/tests/.*|transformation/tests/.*)$")
 # Files whose one job is to say how tests run. A new one changes what every old test does, so a build run
 # adds one, as it changes one, only when the scope lists it.
-TEST_CONFIG = re.compile(r"(?:^|/)(?:conftest\.py|pytest\.ini|tox\.ini|setup\.cfg|\.npmrc|\.pnpmfile\.cjs)$")
+TEST_CONFIG = re.compile(r"(?:^|/)(?:conftest\.py|\.?pytest\.(?:ini|toml)|tox\.ini|setup\.cfg|\.npmrc|\.pnpmfile\.cjs)$")
+# A new file in a test folder that only adds tests. Any other new file there, such as a module that shadows
+# one a test imports, could change what the old tests do, and so could a new pyproject.toml anywhere: pytest
+# takes its settings from the nearest one.
+NEW_TEST = re.compile(r"^(?:ingestion/.*\.(?:test|fixture)\.ts|orchestration/tests/(?:.*/)?test_[^/]*\.py|transformation/tests/.*)$")
+NEW_SETTINGS = re.compile(r"(?:^|/)pyproject\.toml$")
 # Files that help decide what the checks check, and do other work too. The PR body names each one a branch
 # adds, changes or deletes, for the reviewer. dbt keeps a model's unit tests in the model's yml.
 GUARD_PATH = re.compile(
@@ -575,7 +580,7 @@ def core_scope_errors(scope: Any, proof_patch: str) -> list[str]:
     tests, may_change = scope["proof"]["tests"], scope["tests_may_change"]
     if len(set(tests)) != len(tests):
         errors.append("proof.tests names a file twice")
-    not_tests = [path for path in may_change if not (TEST_PATH.match(path) or TEST_CONFIG.search(path))]
+    not_tests = [path for path in may_change if not (TEST_PATH.match(path) or TEST_CONFIG.search(path) or NEW_SETTINGS.search(path))]
     if not_tests:
         errors.append(f"tests_may_change names files that are neither tests nor test settings: {', '.join(not_tests)}")
     frozen = sorted(set(tests) & set(may_change))
@@ -678,13 +683,16 @@ def shipped_proof_differences(tests: list[str], scoped: Path, shipped: Path) -> 
 def guard_changes(changes: list[tuple[str, str]], tests: list[str], may_change: list[str]) -> tuple[list[str], list[str]]:
     """Of the files a branch touched since its base: the tests and test settings the scope does not let it
     touch, then the guards it touched with leave. `changes` is `git diff --name-status --no-renames`, as
-    (status, path). A new test file weakens no check, but new test settings change what every old test
-    does, so those count when added too. The proof's own files are compared byte for byte elsewhere."""
+    (status, path). A new test file weakens no check. New test settings, and any other new file in a test
+    folder, can change what every old test does, so those count when added too. The proof's own files are
+    compared byte for byte elsewhere."""
     unlisted, guards = [], []
     for status, path in changes:
         if path in tests:
             continue
-        if TEST_CONFIG.search(path) or (status != "A" and TEST_PATH.match(path)):
+        added = status == "A"
+        in_tests = bool(TEST_PATH.match(path)) and not (added and NEW_TEST.match(path))
+        if TEST_CONFIG.search(path) or in_tests or (added and NEW_SETTINGS.search(path)):
             (guards if path in may_change else unlisted).append(path)
         elif GUARD_PATH.search(path):
             guards.append(path)
