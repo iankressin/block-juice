@@ -4,8 +4,8 @@ The code behind [docs/agents/factory.md](../../docs/agents/factory.md): two work
 
 | File | What it is |
 |---|---|
-| `../workflows/factory-scope.yml` | The scope run. Starts when a ticket gets `scope`. Posts one scope comment. |
-| `../workflows/factory-build.yml` | The build run. Starts when a ticket gets `ready-for-agent`. Opens or updates a draft PR. |
+| `../workflows/factory-scope.yml` | The scope run. Starts when the repository owner adds `scope`. Posts one scope comment. |
+| `../workflows/factory-build.yml` | The build run. Starts when the repository owner adds `ready-for-agent`. Opens or updates a draft PR. |
 | `scope.md`, `build.md` | The prompts. Model and turn caps are in each workflow's `env`. |
 | `factory.py` | Checks and assembles the scope comment, reads it back, renders the ticket, reads the verdict from the eval answer, masks secrets. Tested in `orchestration/tests/test_factory.py`. |
 | `scores.py` | Prints one row per factory run: how it ended, the model's turns and cost, the verdict and the repo checks. Tested in `orchestration/tests/test_factory_scores.py`. |
@@ -21,7 +21,7 @@ Each job joins a queue per ticket, and a job in progress is never cancelled. A r
 
 Both upload the transcript, with secrets masked, for seven days. When the model step fails, the error it ended with (a dead key, an empty credit balance, a bad model name) goes into the hand-off comment and the PR body, so nobody has to read the run's logs for it. The build run also uploads `answers/<slug>/`.
 
-claude-code-action stops before the model runs when the person who added the label has no write access. So a stranger's Analysis ticket ends with `ready-for-human`. Read it, then add `scope` yourself to run it. The model reads comments only from people with write access and from Apps installed on the repo.
+`claim` runs only when the repository owner added the label, so a label from anyone else starts no job. The Analysis form applies `needs-triage`, not `scope`, so filing a ticket starts nothing. Read a new ticket, then add `scope` yourself to run it. The model reads comments only from people with write access and from Apps installed on the repo.
 
 ## What the model can reach
 
@@ -65,7 +65,7 @@ The scope run works on the eval window only. There `BASH_MAX_TIMEOUT_MS` ends a 
    ```
 
    The `-ignore` is there because actionlint 1.7.12 knows an old `create-github-app-token` that had no `client-id`. v3 takes it.
-2. File an Analysis ticket whose answer the repo already holds; `first-ticket.md` has the text for one. Read the scope comment and check its oracle, window and rows.
+2. File an Analysis ticket whose answer the repo already holds; `first-ticket.md` has the text for one. Add `scope`, then read the scope comment and check its oracle, window and rows.
 3. Add `ready-for-agent`. Review the draft PR: the comparison table, the factory checks, the files. Read the transcript in the run's artifacts.
 4. Close the PR without merging and delete its `factory/<issue>-<slug>` branch.
 

@@ -7,7 +7,7 @@ These rules cover changes to the factory's workflows (`workflows/factory-*.yml`)
 - The model runs only in the `work` job, which has no App token and a `GITHUB_TOKEN` that only reads. Its step gets only the secrets its tools use. Only `claim` and `publish` mint the App token, each on a fresh runner. The deny rules in `--disallowedTools` do not replace the missing token.
 - The model can change anything on the `work` runner, so `publish` trusts nothing that `work` made after the model step. It takes the branch and its base commit from step outputs set before the model ran. The verdict and the check results come after the model, so they go only into the PR body, the labels and the comments, where a human reads them.
 - `publish` runs `factory/factory.py` from the default branch, restores no cache, and reads the model's files as data. It applies, commits and pushes with git hooks off, and never forces a push.
-- The model reads the ticket only through `factory.py ticket`. It keeps comments from the repo's owners, members and collaborators and from Apps, drops the HTML comments GitHub does not render, and tells the model to read a stranger's issue as data. The build run takes its scope only from a comment the App posted.
+- The model reads the ticket only through `factory.py ticket`. The title and body come from the label event, as they were when the owner added the label, so an edit after it waits for the next label. It keeps comments from the repo's owners, members and collaborators and from Apps, drops the HTML comments GitHub does not render, and tells the model to read a stranger's issue as data. The build run takes its scope only from a comment the App posted.
 
 ## Secrets
 

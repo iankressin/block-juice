@@ -190,12 +190,14 @@ def build_run(tmp_path, bj):
     body = f"<!-- factory:scope -->\nThe scope.\n\n```yaml\n{SCOPE}```\n\n```csv\n{REFERENCE}```\n"
     comments = tmp_path / "comments.json"
     comments.write_text(json.dumps([[{"user": {"login": BOT, "type": "Bot"}, "body": body}]]))
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"issue": {"number": 12, "title": "Sample", "body": "A question.", "user": {"login": "owner"}, "author_association": "OWNER"}}))
     (tmp_path / "runner").mkdir()
     (tmp_path / "transformation").mkdir()
     env = {
         **os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp_path / "runner"),
         "GH_REPO": "owner/repo", "ISSUE": "12", "BOT": BOT, "FAKE_COMMENTS": str(comments), "FAKE_BJ": bj,
-        "PYTHONPATH": str(REPO / "orchestration"),
+        "PYTHONPATH": str(REPO / "orchestration"), "GITHUB_EVENT_PATH": str(event),
     }
     outputs = {"glue": {"dir": str(REPO / ".github/factory")}}
     run_step("scope", env, outputs, tmp_path)

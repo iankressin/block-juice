@@ -23,9 +23,10 @@ env:
   RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
 jobs:
-  # The run's first write. A run that finds the label gone does nothing else.
+  # The run's first write. A run that finds the label gone does nothing else. Only the repository owner's label
+  # starts a run: anyone can file an issue, and the labels an issue form applies count as the filer's.
   claim:
-    if: github.event.label.name == 'ready-for-agent'
+    if: github.event.label.name == 'ready-for-agent' && github.event.sender.login == github.repository_owner
     # On each job, not the workflow, so a run for any other label never joins the queue and bumps a waiting job.
     concurrency:
       group: factory-${{ github.event.issue.number }}
@@ -135,7 +136,8 @@ jobs:
         run: |
           raw="$RUNNER_TEMP/raw"
           mkdir -p "$raw" .factory
-          gh api "repos/$GH_REPO/issues/$ISSUE" > "$raw/issue.json"
+          # The issue as it was when the owner added the label, so an edit after the label waits for the next one.
+          jq .issue "$GITHUB_EVENT_PATH" > "$raw/issue.json"
           gh api --paginate --slurp "repos/$GH_REPO/issues/$ISSUE/comments" > "$raw/comments.json"
           if ! uv run --project orchestration python "$FACTORY/factory.py" extract "$raw/comments.json" "$BOT" "$RUNNER_TEMP/scope" > "$RUNNER_TEMP/scope.out"; then
             echo "scoped=false" >> "$GITHUB_OUTPUT"

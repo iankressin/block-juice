@@ -6,11 +6,13 @@ How analysis tickets become pipeline PRs without a human at the keyboard. The de
 
 | Label | Who sets it | What happens |
 |---|---|---|
-| `scope` | the Analysis issue form on filing, or a human to run scope again | a scope run starts |
-| `ready-for-agent` | a human, after reading the scope comment | a build run starts |
+| `scope` | the repository owner, after reading a new ticket or to run scope again | a scope run starts |
+| `ready-for-agent` | the repository owner, after reading the scope comment | a build run starts |
 | `ready-for-human` | a build run that failed, or a human | nothing. A human reads the ticket and the draft PR |
 | `reference-mismatch` | a build run, on the PR | the `reference_match` check ran and the pipeline did not match within tolerance, or the reference the build shipped differs from the scope |
 | `not-verified` | a build run, on the PR | the answer holds no valid `reference_match` check: the `coverage` check failed because the eval window is not fully loaded, the upstream build failed, or `bj answer --eval` wrote no new answer (the PR then quotes bj's error), or `publish` could not check the shipped reference. The pipeline is unproven, not wrong |
+
+Only the repository owner's `scope` and `ready-for-agent` start a run. Anyone can file a ticket, which the form labels `needs-triage`, and the same labels from anyone else start nothing. A run reads the ticket's title and body as they were when the label went on, so after an edit, add the label again.
 
 A run's first write removes the label that started it. That is the claim. A second run on the same ticket queues behind the first and finds the label gone, so it exits at once.
 
@@ -42,7 +44,7 @@ To change the reference, edit the ticket or reply, then add `scope` again. The n
 
 ## What a human does
 
-1. File an Analysis ticket through the form. Say why you want it and what counts.
+1. File an Analysis ticket through the form, or read one someone else filed. Say why you want it and what counts. Add `scope`.
 2. Read the scope comment. Check the oracle, the window and the definitions. Edit and relabel `scope` until it is right.
 3. Add `ready-for-agent`.
 4. Review the draft PR. To have the agent address review comments, comment on the ticket and add `ready-for-agent` again. To fix by hand, push to the branch.
