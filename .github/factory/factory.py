@@ -753,7 +753,9 @@ def comment_command(folder: Path) -> str:
     if not prose.strip():
         raise Invalid(f"{folder / 'comment.md'} is empty")
     check(scope_yaml, reference_csv)
-    return scope_comment(prose, scope_yaml, reference_csv)
+    comment = scope_comment(prose, scope_yaml, reference_csv)
+    reads_back(comment, "csv", scope_yaml, reference_csv.strip())
+    return comment
 
 
 def extract_command(comments_path: Path, bot: str, folder: Path) -> str:

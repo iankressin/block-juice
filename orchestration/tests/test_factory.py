@@ -837,6 +837,16 @@ def test_prose_that_would_swap_the_scope_a_build_run_reads_posts_no_comment(tmp_
     assert "no longer read back as the files that were checked" in err
 
 
+def test_prose_that_would_swap_an_analysis_scope_posts_no_comment(tmp_path, capsys):
+    swapped = SCOPE.replace("value: 0", "value: 1000000")
+    prose = f"{PROSE}\n```yaml\n{swapped}```\n\n````text\n```diff\n```x\n````\n"
+    assert factory.scope_blocks(factory.scope_comment(prose, SCOPE, REFERENCE))[0] == swapped, "this prose no longer swaps the yaml block, so the test proves nothing"
+    assert factory.main(["comment", str(scope_run_output(tmp_path, prose=prose))]) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "no longer read back as the files that were checked" in err
+
+
 def test_reads_back_refuses_a_comment_whose_blocks_differ_from_the_checked_files():
     comment = factory.core_scope_comment(CORE_PROSE, CORE_SCOPE, PROOF_PATCH, BASE)
     factory.reads_back(comment, "diff", CORE_SCOPE, PROOF_PATCH)
