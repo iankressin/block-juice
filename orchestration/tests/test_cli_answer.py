@@ -414,7 +414,47 @@ def test_dbt_tests_get_what_the_stream_inputs_loaded_and_state_answers_get_nothi
     write_question(tmp_path)
     monkeypatch.setattr(answer, "compile_analyses", lambda project, names, blocks: (MANIFEST, ["analysis.t.holders"]))
     answer.run(tmp_path, "eth-total")
-    assert offline.dbt_coverages == [{TRANSFERS: LOADED}, {}]
+    # LOADED records no loads, so what it proves is its cursor's blocks under the file's filter,
+    # narrowed to the token the input names.
+    assert [{name: (c["filter"], c["verified_ranges"]) for name, c in var.items()} for var in offline.dbt_coverages] == [
+        {TRANSFERS: ({"wallets": [WALLET], "tokens": [USDC.lower()]}, [[100, 180]])}, {}]
+
+
+UNI = "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+OTHER = "0x00000000000000000000000000000000000000b0"
+
+
+def recorded_load(first, last, filters):
+    return {"first": first, "last": last, "verified": True, "config": {
+        "version": 1, "source": "ethereum", "table": "erc20_transfers", "startBlock": first,
+        "datasetHash": "dataset", "filter": filters, "unrestricted": ["wallets"], "settings": {}}}
+
+
+def test_dbt_tests_get_what_the_loads_prove_for_the_inputs_own_filter(history, offline, monkeypatch):
+    # The load holds USDC for two wallets. addresses.json has since gained a token and a wallet nobody loaded.
+    read = replace(LOADED, filter={"tokens": [USDC, UNI], "wallets": [WALLET, OTHER, "0x00000000000000000000000000000000000000c0"]},
+                   evidence=(recorded_load(100, 180, {"tokens": [USDC.lower()], "wallets": [WALLET.lower(), OTHER]}),),
+                   dataset_hash="dataset", unrestricted=frozenset({"wallets"}))
+    monkeypatch.setattr(answer.coverage, "read", lambda root, name: read)
+    history("{chain: ethereum, blocks: [120, 150]}",
+            f'[{{source: {TRANSFERS}, filter: {{tokens: ["{USDC.lower()}"], wallets: ["{WALLET.lower()}"]}}}}]')
+    proven = offline.dbt_coverages[-1][TRANSFERS]
+    assert (proven["filter"], proven["verified_ranges"], proven["covered"]) == (
+        {"tokens": [USDC.lower()], "wallets": [WALLET.lower()]}, [[100, 180]], [100, 180])
+
+
+def test_inputs_that_share_a_source_give_dbt_what_the_loads_prove_for_all_of_them():
+    read = replace(LOADED, evidence=(
+        recorded_load(100, 180, {"tokens": [USDC.lower()], "wallets": [WALLET.lower(), OTHER]}),
+        recorded_load(181, 250, {"tokens": [USDC.lower()]}),
+    ), dataset_hash="dataset", unrestricted=frozenset({"wallets"}))
+    one, other = (SourceInput(TRANSFERS, {"tokens": [USDC], "wallets": [w]}) for w in (WALLET, OTHER))
+    proven = answer.coverage_var([one, other], {TRANSFERS: read})[TRANSFERS]
+    assert (proven["filter"]["wallets"], proven["verified_ranges"]) == (sorted([WALLET, OTHER]), [[100, 250]])
+    # An input that leaves wallets out reads every wallet, which only the second load holds.
+    every = SourceInput(TRANSFERS, {"tokens": [USDC]})
+    proven = answer.coverage_var([one, every], {TRANSFERS: read})[TRANSFERS]
+    assert (proven["filter"], proven["verified_ranges"]) == ({"tokens": [USDC]}, [[181, 250]])
 
 
 def test_dbt_test_runs_only_the_tests_on_the_marts_the_analyses_read(monkeypatch):
@@ -579,11 +619,12 @@ def test_coverage_reaches_dbt_test_as_a_var_only_when_there_is_some(monkeypatch)
         return SimpleNamespace(exception=None, result=SimpleNamespace(results=[]))
 
     monkeypatch.setattr(answer, "dbt", dbt)
-    answer.run_dbt_tests(Path("transformation"), ["usdc_flows"], {TRANSFERS: LOADED})
+    proven = {TRANSFERS: {"filter": {"tokens": [USDC]}, "verified_ranges": [[100, 180]], "covered": [100, 180]}}
+    answer.run_dbt_tests(Path("transformation"), ["usdc_flows"], proven)
     answer.run_dbt_tests(Path("transformation"), ["eth_total"], {})
     flows, eth = calls
     assert flows[: flows.index("--vars")] == ("test", "--select", "1+usdc_flows", "+usdc_flows,tag:coverage")
-    assert json.loads(flows[flows.index("--vars") + 1]) == {"coverage": {TRANSFERS: LOADED.to_json()}}
+    assert json.loads(flows[flows.index("--vars") + 1]) == {"coverage": proven}
     assert eth[:eth.index("--target-path")] == ("test", "--select", "1+eth_total", "+eth_total,tag:coverage")
 
 

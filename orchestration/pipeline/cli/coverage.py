@@ -134,7 +134,10 @@ class Coverage:
             if any(begin <= first and end >= last for begin, end in ranges):
                 return []
             unnamed = self.unnamed_keys(wanted, all_wallets=all_wallets)
-            if unnamed:
+            # An empty list stands for values each load holds: the hint shows only when naming the
+            # keys would cover the window, not when the loads stop short of it anyway.
+            named = self.verified_ranges({**wanted, **dict.fromkeys(unnamed, [])}, all_wallets=all_wallets)
+            if unnamed and any(begin <= first and end >= last for begin, end in named):
                 keys = ", ".join(unnamed)
                 return [f"the recorded loads restrict {keys}, which the input's filter does not name; "
                         f"add {keys} to the input's filter in question.yaml"]
@@ -163,6 +166,20 @@ class Coverage:
             if missing:
                 gaps.append(f"{key} not in addresses.json: {', '.join(missing)}")
         return gaps
+
+    def proven(self, wanted: dict[str, list[str]], *, all_wallets: bool = False) -> dict[str, Any]:
+        """to_json(), with the filter and blocks the recorded loads prove for `wanted` in place of
+        addresses.json's. Without records, the cursor's blocks under the file's filter, narrowed by `wanted`."""
+        if self.evidence is None:
+            wanted = {**self.filter, **wanted}
+            ranges = [self.covered] if self.covered and not self.gaps(self.covered, wanted, all_wallets=all_wallets) else []
+        else:
+            ranges = self.verified_ranges(wanted, all_wallets=all_wallets)
+        result = {**self.to_json(), "filter": wanted, "covered": list(ranges[0]) if len(ranges) == 1 else None,
+                  "verified_ranges": [list(pair) for pair in ranges]}
+        if self.evidence is not None:
+            result["provenance"] = "verified" if result["covered"] else "unverified"
+        return result
 
     def to_json(self) -> dict[str, Any]:
         result = {
