@@ -12,7 +12,7 @@ How analysis tickets become pipeline PRs without a human at the keyboard. The de
 | `reference-mismatch` | a build run, on the PR | the `reference_match` check ran and the pipeline did not match within tolerance, or the reference the build shipped differs from the scope |
 | `not-verified` | a build run, on the PR | the answer holds no valid `reference_match` check: the `coverage` check failed because the eval window is not fully loaded, the upstream build failed, or `bj answer --eval` wrote no new answer (the PR then quotes bj's error), or `publish` could not check the shipped reference. The pipeline is unproven, not wrong |
 
-Only the repository owner's `scope` and `ready-for-agent` start a run. Anyone can file a ticket, which the form labels `needs-triage`, and the same labels from anyone else start nothing.
+Only the repository owner's `scope` and `ready-for-agent` start a run. Anyone can file a ticket, which the form labels `needs-triage`, and the same labels from anyone else start nothing. A run reads the ticket's title and body as they were when the label went on, so after an edit, add the label again.
 
 A run's first write removes the label that started it. That is the claim. A second run on the same ticket queues behind the first and finds the label gone, so it exits at once.
 

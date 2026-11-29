@@ -136,7 +136,8 @@ jobs:
         run: |
           raw="$RUNNER_TEMP/raw"
           mkdir -p "$raw" .factory
-          gh api "repos/$GH_REPO/issues/$ISSUE" > "$raw/issue.json"
+          # The issue as it was when the owner added the label, so an edit after the label waits for the next one.
+          jq .issue "$GITHUB_EVENT_PATH" > "$raw/issue.json"
           gh api --paginate --slurp "repos/$GH_REPO/issues/$ISSUE/comments" > "$raw/comments.json"
           if ! uv run --project orchestration python "$FACTORY/factory.py" extract "$raw/comments.json" "$BOT" "$RUNNER_TEMP/scope" > "$RUNNER_TEMP/scope.out"; then
             echo "scoped=false" >> "$GITHUB_OUTPUT"
