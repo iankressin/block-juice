@@ -327,15 +327,18 @@ jobs:
           mkdir -p "$RUNNER_TEMP/transcript" "$RUNNER_TEMP/out"
           if [ -d ~/.claude/projects ]; then cp -R ~/.claude/projects/. "$RUNNER_TEMP/transcript/"; fi
           if [ -f "$EXECUTION_FILE" ]; then cp "$EXECUTION_FILE" "$RUNNER_TEMP/transcript/"; fi
-          if [ -f "$RUNNER_TEMP/out/changes.patch" ]; then cp "$RUNNER_TEMP/out/changes.patch" "$RUNNER_TEMP/changes.raw"; fi
+          # A patch that holds the credential, as is or encoded, stays out of the artifact, which any signed-in
+          # user can read: the mask below hides only the plain form. The finding crosses as an output, so publish
+          # refuses the push and says to rotate the key. A search that cannot run counts as a finding.
+          if [ -f "$RUNNER_TEMP/out/changes.patch" ]; then
+            printf '%s\0' "$RUNNER_TEMP/out/changes.patch" > "$RUNNER_TEMP/patch-list"
+            if ! uv run --project orchestration python "$FACTORY/factory.py" leaks "$RUNNER_TEMP/patch-list" CLAUDE_CODE_OAUTH_TOKEN; then
+              rm -f "$RUNNER_TEMP/out/changes.patch"
+              echo "leaked=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
           uv run --project orchestration python "$FACTORY/factory.py" scrub "$RUNNER_TEMP/transcript" CLAUDE_CODE_OAUTH_TOKEN
           uv run --project orchestration python "$FACTORY/factory.py" scrub "$RUNNER_TEMP/out" CLAUDE_CODE_OAUTH_TOKEN
-          # This mask hides a credential in the model's changes from the artifact, and so from publish's own
-          # search for one. The finding crosses as an output, so publish still refuses the push.
-          if [ -f "$RUNNER_TEMP/changes.raw" ] && ! cmp -s "$RUNNER_TEMP/changes.raw" "$RUNNER_TEMP/out/changes.patch"; then
-            echo "leaked=true" >> "$GITHUB_OUTPUT"
-          fi
-          rm -f "$RUNNER_TEMP/changes.raw"
 
       # Only after the mask above ended well: a failed mask must not publish what it was meant to hide.
       - uses: actions/upload-artifact@v4
@@ -362,7 +365,7 @@ jobs:
   # guard for the rest.
   verify:
     needs: [claim, work]
-    if: needs.claim.outputs.claimed == 'true'
+    if: needs.claim.outputs.claimed == 'true' && needs.work.outputs.leaked != 'true'
     concurrency:
       group: factory-${{ github.event.issue.number }}
       cancel-in-progress: false
@@ -543,7 +546,7 @@ jobs:
             echo "::error::the model's changes contain a secret, so nothing is pushed"
             exit 1
           fi
-          # The work job masks the patch before it uploads it, so a secret it found there is gone by now.
+          # The work job keeps a patch that holds the secret out of the artifact, so there is none to search here.
           if [ "$WORK_LEAKED" = true ]; then
             echo "leaked=true" >> "$GITHUB_OUTPUT"
             echo "::error::the work job found a secret in the model's changes, so nothing is pushed"

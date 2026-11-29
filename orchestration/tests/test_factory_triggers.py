@@ -104,9 +104,14 @@ def test_a_bug_tickets_proof_is_of_the_commit_the_run_pushed():
     assert 'if [ "$head" != "$PUSHED" ]; then' in pr["run"]
 
 
-def test_a_secret_the_work_job_masked_still_stops_the_push():
+def test_a_patch_that_holds_the_secret_stays_out_of_the_artifact_and_stops_the_push():
     workflow = jobs(REPO / ".github/workflows/factory-core-build.yml")
     assert workflow["work"]["outputs"]["leaked"] == "${{ steps.transcript.outputs.leaked }}"
+    collect = next(step for step in workflow["work"]["steps"] if step.get("id") == "transcript")["run"]
+    searched = collect.index('leaks "$RUNNER_TEMP/patch-list" CLAUDE_CODE_OAUTH_TOKEN')
+    assert searched < collect.index('rm -f "$RUNNER_TEMP/out/changes.patch"') < collect.index('echo "leaked=true"')
+    assert searched < collect.index('scrub "$RUNNER_TEMP/out"'), "the mask runs first and hides what the search looks for"
+    assert "needs.work.outputs.leaked != 'true'" in workflow["verify"]["if"]
     mask = next(step for step in workflow["publish"]["steps"] if step.get("name") == "Mask secrets in the PR body")
     assert mask["env"]["WORK_LEAKED"] == "${{ needs.work.outputs.leaked }}"
     assert 'if [ "$WORK_LEAKED" = true ]; then' in mask["run"]
