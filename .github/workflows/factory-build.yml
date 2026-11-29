@@ -124,8 +124,8 @@ jobs:
         working-directory: orchestration
 
       # scoped=false tells publish the ticket has no valid scope comment, as against a step that failed earlier.
-      # The model reads the scope in .factory/, inside the checkout it edits, so the verdict step checks the
-      # reference the model shipped against the copy kept outside it.
+      # The model reads the scope in .factory/, inside the checkout it edits, and can rewrite anything on this
+      # runner, so publish reads the scope comment again to check the reference the model shipped.
       - name: Read the scope comment
         id: scope
         env:
@@ -149,7 +149,6 @@ jobs:
             echo "slug=$slug"
             echo "name=$name"
             echo "branch=factory/$ISSUE-$slug"
-            echo "dir=$RUNNER_TEMP/scope"
           } >> "$GITHUB_OUTPUT"
 
       # base_sha is the commit publish applies the model's patch to. The git config is saved for the step that
@@ -217,10 +216,8 @@ jobs:
           check_help=$(uv run --project orchestration bj check --help)
           if grep -q -- '--eval' <<< "$check_help"; then
             echo "answer_dir=answers/$SLUG/eval" >> "$GITHUB_OUTPUT"
-            echo "check_eval=true" >> "$GITHUB_OUTPUT"
           else
             echo "answer_dir=answers/$SLUG" >> "$GITHUB_OUTPUT"
-            echo "check_eval=false" >> "$GITHUB_OUTPUT"
           fi
 
       # A Portal other than the public one, as a secret since its name need not be public. Only the host
@@ -299,25 +296,18 @@ jobs:
       # Builds what the reference analysis reads from the committed code, then answers over the eval window.
       # A failed build fails the verdict, since the analysis would read the tables the model's own loop left.
       # The verdict is the reference_match check of an answer this step wrote, never one the model wrote, against
-      # the reference the scope holds.
+      # the reference the model shipped. The model can reach this step's result too; publish checks that reference
+      # against the scope, and a human's review of the PR is the guard for the rest.
       - name: Answer over the eval window as the verdict
         id: verdict
         env:
           FACTORY: ${{ steps.glue.outputs.dir }}
           SLUG: ${{ steps.scope.outputs.slug }}
-          SCOPE: ${{ steps.scope.outputs.dir }}
         run: |
           since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           analysis=$(uv run --project orchestration python -c "import sys, yaml; print((yaml.safe_load(open(sys.argv[1])).get('reference') or {}).get('analysis', ''))" "answers/$SLUG/question.yaml" || true)
           if [ -z "$analysis" ]; then
             printf 'status=failed\nkind=not_run\ndetail=answers/%s/question.yaml has no reference\n' "$SLUG" | tee -a "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # bj checks against the copies the model wrote, so a row it changed or a tolerance it widened is a
-          # mismatch before bj runs.
-          differs=$(uv run --project orchestration python "$FACTORY/factory.py" reference-check "$SCOPE" "answers/$SLUG")
-          if [ -n "$differs" ]; then
-            printf '%s\n' "$differs" | tee -a "$GITHUB_OUTPUT"
             exit 0
           fi
           built=0
@@ -432,9 +422,6 @@ jobs:
       BASE: ${{ github.event.repository.default_branch }}
       BRANCH: ${{ needs.work.outputs.branch }}
       SLUG: ${{ needs.work.outputs.slug }}
-      STATUS: ${{ needs.work.outputs.status }}
-      KIND: ${{ needs.work.outputs.kind }}
-      DETAIL: ${{ needs.work.outputs.detail }}
     steps:
       - name: Create the App token
         id: app
@@ -459,6 +446,13 @@ jobs:
         run: |
           cp -R .github/factory "$RUNNER_TEMP/glue"
           echo "dir=$RUNNER_TEMP/glue" >> "$GITHUB_OUTPUT"
+
+      # Only for the reference check below, which needs PyYAML. No cache, and no python-version, which would
+      # make a virtualenv in the checkout.
+      - uses: astral-sh/setup-uv@v6
+        if: needs.work.result == 'success'
+        with:
+          enable-cache: false
 
       - uses: actions/download-artifact@v4
         if: needs.work.result == 'success'
@@ -528,6 +522,35 @@ jobs:
             exit 1
           fi
 
+      # bj checks against the reference the model shipped, and the model could rewrite the work job's check of
+      # it, so the check runs here: the default branch's glue reads the scope comment again and compares it with
+      # the files the patch ships, as data. A difference is a mismatch whatever the work job said, and a check
+      # that cannot run leaves the answer unproven. uv brings the PyYAML that orchestration/uv.lock pins. It runs
+      # from a folder holding only copies of the two files, since it looks for a .venv, a .python-version or a
+      # config in its folder and above, and the checkout holds the model's files now.
+      - name: Check the shipped reference against the scope
+        id: reference
+        if: needs.work.result == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BOT: ${{ needs.claim.outputs.bot }}
+          GLUE: ${{ steps.glue.outputs.dir }}
+        run: |
+          gh api --paginate --slurp "repos/$GH_REPO/issues/$ISSUE/comments" > "$RUNNER_TEMP/comments.json"
+          err="$RUNNER_TEMP/reference.err"
+          shipped="$RUNNER_TEMP/shipped"
+          mkdir -p "$shipped/answers/$SLUG"
+          for name in question.yaml reference.csv; do
+            if [ -f "answers/$SLUG/$name" ]; then cp "answers/$SLUG/$name" "$shipped/answers/$SLUG/"; fi
+          done
+          glue() { (cd "$shipped" && uv run --no-project --no-config --python "$PYTHON_VERSION" --with 'pyyaml==6.0.3' python -I "$GLUE/factory.py" "$@"); }
+          if ! glue extract "$RUNNER_TEMP/comments.json" "$BOT" "$RUNNER_TEMP/scope" > /dev/null 2> "$err" \
+            || ! differs=$(glue reference-check "$RUNNER_TEMP/scope" "answers/$SLUG" 2> "$err"); then
+            printf 'status=failed\nkind=not_run\ndetail=the reference check could not run: %s\n' "$(grep -v '^ *$' "$err" | tail -n 1 | cut -c 1-400)" | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "$differs" ]; then printf '%s\n' "$differs" | tee -a "$GITHUB_OUTPUT"; fi
+
       # The App's bot user signs the commit, so its id goes in the noreply address. A push the branch rejects,
       # because someone pushed to it while the run worked, goes to a human: the run never forces a push.
       - name: Commit and push
@@ -559,6 +582,9 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           TITLE: ${{ github.event.issue.title }}
+          STATUS: ${{ steps.reference.outputs.status || needs.work.outputs.status }}
+          KIND: ${{ steps.reference.outputs.kind || needs.work.outputs.kind }}
+          DETAIL: ${{ steps.reference.outputs.detail || needs.work.outputs.detail }}
           TYPECHECK: ${{ needs.work.outputs.typecheck }}
           PACKAGE_TESTS: ${{ needs.work.outputs.package_tests }}
           DBT_PARSE: ${{ needs.work.outputs.dbt_parse }}
@@ -614,6 +640,9 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           PR_URL: ${{ steps.pr.outputs.url }}
+          STATUS: ${{ steps.reference.outputs.status || needs.work.outputs.status }}
+          KIND: ${{ steps.reference.outputs.kind || needs.work.outputs.kind }}
+          DETAIL: ${{ steps.reference.outputs.detail || needs.work.outputs.detail }}
           NOTHING: ${{ steps.pr.outputs.nothing }}
           CHECKS: ${{ needs.work.outputs.typecheck }} ${{ needs.work.outputs.package_tests }} ${{ needs.work.outputs.dbt_parse }} ${{ needs.work.outputs.pytest }}
         run: |

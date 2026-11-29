@@ -73,8 +73,13 @@ def answer_files(repo_root: Path, question) -> set[str]:
 
 
 def git(repo_root: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True, text=True,
-                          timeout=GIT_TIMEOUT_SECONDS)
+    try:
+        return subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True, text=True,
+                              timeout=GIT_TIMEOUT_SECONDS)
+    except FileNotFoundError:
+        raise BadInput("git is not on PATH; --affected needs it to list the changed files") from None
+    except subprocess.TimeoutExpired:
+        raise BadInput(f"git {args[0]} took longer than {GIT_TIMEOUT_SECONDS}s") from None
 
 
 def changed_files(repo_root: Path, ref: str) -> list[str]:

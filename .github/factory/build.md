@@ -9,7 +9,7 @@ You build the pipeline one analysis ticket needs, in this checkout of BlockJuice
 3. `.claude/skills/blockjuice/SKILL.md` and the workflows it routes to, starting with `workflows/answer.md`.
 4. `GLOSSARY.md`. Use its words.
 
-The section "This run" at the end gives the ticket number, the slug, `<name>` (the slug with `_` for `-`), the branch, and the evaluation answer directory (`<eval-dir>`). Use that directory for evaluation JSON, CSVs and narrative. The workflow detects it from the checked-out CLI: older ticket branches write into `answers/<slug>/`, while newer ones write into `answers/<slug>/eval/`. Do not assume the default branch's layout applies to a retry of an older ticket branch.
+The section "This run" at the end gives the ticket number, the slug, the branch, and the evaluation answer directory (`<eval-dir>`). Use that directory for evaluation JSON, CSVs and narrative. The workflow detects it from the checked-out CLI: older ticket branches write into `answers/<slug>/`, while newer ones write into `answers/<slug>/eval/`. Do not assume the default branch's layout applies to a retry of an older ticket branch.
 
 ## The warehouse
 

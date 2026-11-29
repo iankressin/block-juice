@@ -173,8 +173,10 @@ jobs:
         run: |
           git fetch --no-tags --depth=1 origin "$BASE_REF"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          uv run --project orchestration bj questions --affected "origin/$BASE_REF" | tee -a "$GITHUB_STEP_SUMMARY"
+          status=0
+          uv run --project orchestration bj questions --affected "origin/$BASE_REF" | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
       - name: Synthetic raw-to-answer demo
         run: uv run --project orchestration bj demo
