@@ -8,6 +8,8 @@ from pipeline.project import REPO_ROOT
 
 MARTS_DIR = REPO_ROOT / "transformation" / "models" / "marts"
 DEFAULT_CRON = "0 6 * * *"
+# The job that builds every pipeline. Dagster refuses two jobs of one name, so no marts folder may take it.
+DAILY_JOB = "daily"
 # A pipeline that runs at another time gets an entry here: {"prices": "0 * * * *"}.
 CRON_OVERRIDES: dict[str, str] = {}
 
@@ -18,6 +20,10 @@ def pipelines(marts_dir: Path, overrides: dict[str, str]) -> dict[str, str]:
     names = sorted(
         folder.name for folder in marts_dir.iterdir() if folder.is_dir() and any(folder.rglob("*.sql"))
     )
+    if DAILY_JOB in names:
+        raise ValueError(
+            f"marts/{DAILY_JOB}/ would make a job named {DAILY_JOB}, the job that builds every pipeline; rename the folder"
+        )
     for name in overrides:
         if name not in names:
             raise ValueError(f"CRON_OVERRIDES names {name}, which is no folder of marts")
@@ -41,7 +47,7 @@ schedules = [dg.ScheduleDefinition(job=job, cron_schedule=PIPELINES[job.name]) f
 # A single graph shares upstream ingestion and dbt models across every mart. Keep the existing
 # individual jobs and schedules for installations that only run a subset of the project.
 daily = dg.define_asset_job(
-    "daily",
+    DAILY_JOB,
     selection=build_dbt_asset_selection(
         [transformation_assets], dbt_select="path:models/marts"
     ).upstream(),

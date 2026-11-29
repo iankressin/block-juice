@@ -29,6 +29,7 @@ Files in this folder:
 
 - An asset key or check that no job in `schedules.py:jobs` selects fails `test_definitions.py`.
 - Every entry in `schedules.py:PIPELINES`, and the `daily` job, runs on `DEFAULT_CRON` (`0 6 * * *`), except those `CRON_OVERRIDES` names.
+- `schedules.py:pipelines` raises `ValueError` for a marts folder named `daily`, since Dagster refuses two jobs of one name and the `daily` job (`DAILY_JOB`) takes it.
 - `concurrency.py:DEFAULT_LIMITS` allows 4 ingestion runs and 1 dbt build at once. `BJ_INGESTION_CONCURRENCY` and `BJ_DBT_CONCURRENCY` override them with an integer from 1 to 64; anything else raises `ValueError` (`concurrency.py:concurrency_limit`).
 - `concurrency.py:warehouse_slot` waits with jittered backoff from 0.25 s up to 5 s. When Postgres has no free connections, `connect_for_slot` returns None and the slot waits. `monitor_slot` checks every second that the lock is still held, and cancels the run if it is lost.
 - `warehouse.py:connect` needs `WAREHOUSE_HOST`, `WAREHOUSE_PORT`, `WAREHOUSE_USER`, `WAREHOUSE_PASSWORD` and `WAREHOUSE_DB`, and the readers need `RAW_SCHEMA`. Each reader checks that its table exists first and returns an empty result when it doesn't.

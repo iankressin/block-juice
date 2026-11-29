@@ -123,7 +123,7 @@ def test_creates_the_sources_file_of_a_new_source(repo):
 
     yml = (repo / "transformation/models/staging/optimism/_optimism__token_bridge__sources.yml").read_text()
     shape = (repo / "transformation/models/staging/ethereum/_ethereum__sources.yml").read_text()
-    assert yml.splitlines()[:7] == shape.replace("ethereum", "optimism").splitlines()[:7]
+    assert yml.splitlines()[:7] == shape.replace("name: ethereum", 'name: "optimism"').splitlines()[:7]
     (optimism,) = yaml.safe_load(yml)["sources"]
     assert optimism["name"] == "optimism"
     assert optimism["schema"] == "{{ env_var('RAW_SCHEMA', 'raw') }}"
@@ -132,6 +132,15 @@ def test_creates_the_sources_file_of_a_new_source(repo):
     source_ts = (repo / "ingestion/sources/optimism-token-bridge/src/source.ts").read_text()
     assert 'name: "optimism"' in source_ts and 'name: "arbitrum"' not in source_ts
     assert ("optimism", "token_bridge") in sources_of(repo)
+
+
+@pytest.mark.parametrize("source, table", [("null", "token_bridge"), ("optimism", "true"), ("yes", "off")])
+def test_a_name_yaml_reads_as_a_keyword_stays_a_string(repo, source, table):
+    assert run(repo, source, table, TEMPLATE) == 0
+    yml = repo / f"transformation/models/staging/{source}/_{source}__{table}__sources.yml"
+    (declared,) = yaml.safe_load(yml.read_text())["sources"]
+    assert (declared["name"], declared["tables"][0]["name"]) == (source, table)
+    assert (source, table) in sources_of(repo)
 
 
 def test_a_failed_generator_leaves_the_files_and_exits_1(repo, monkeypatch, capsys):

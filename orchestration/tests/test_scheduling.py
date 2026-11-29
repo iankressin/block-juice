@@ -54,6 +54,13 @@ def test_an_override_for_no_pipeline_is_an_error(tmp_path):
         pipelines(tmp_path, {"bridges": "0 * * * *"})
 
 
+def test_a_marts_folder_named_for_the_daily_job_is_an_error(tmp_path):
+    (tmp_path / "daily").mkdir()
+    (tmp_path / "daily" / "daily.sql").write_text("select 1")
+    with pytest.raises(ValueError, match="marts/daily/"):
+        pipelines(tmp_path, {})
+
+
 def test_the_shipped_pipelines_are_the_marts_folders():
     marts = Path(__file__).resolve().parents[2] / "transformation" / "models" / "marts"
     assert PIPELINES.keys() == {folder.name for folder in marts.iterdir() if folder.is_dir()}
