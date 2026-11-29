@@ -400,15 +400,17 @@ DIFF_HEADER = re.compile(r'^diff --git (?:"a/((?:[^"\\]|\\.)*)"|a/(\S+)) (?:"b/(
 
 
 def patch_problems(patch: str) -> list[str]:
-    """Why a patch must not be applied: a binary file, a symlink, a mode change, a path git had to quote,
-    or a path the factory never changes. Parsed from the patch's own headers, and a header this cannot
-    read counts against the patch."""
+    """Why a patch must not be applied: a binary file, a symlink, an executable file, a mode change, a path
+    git had to quote, or a path the factory never changes. Parsed from the patch's own headers, and a header
+    this cannot read counts against the patch."""
     problems = []
     for line in patch.splitlines():
         if line.startswith("GIT binary patch"):
             problems.append("a binary file")
         elif line.startswith(("new file mode 120000", "new mode 120000")):
             problems.append("a symlink")
+        elif line.startswith("new file mode 100755"):
+            problems.append("an executable file")
         elif line.startswith("old mode "):
             problems.append("a mode change")
         elif line.startswith("diff --git "):
@@ -427,9 +429,9 @@ def patch_problems(patch: str) -> list[str]:
 
 def staged_problems(paths: list[str], summary: str, numstat: list[str]) -> list[str]:
     """Why the index must not be committed, with git as the authority on what the patch did: a path the
-    factory never changes, a mode change, a symlink, a rename or copy, or a binary file. `paths` is
-    `git diff --cached -z --name-only --no-renames`, `summary` is `git diff --cached --summary`, and
-    `numstat` is `git diff --cached -z --numstat --no-renames`, where a binary file shows as `-\t-`."""
+    factory never changes, a mode change, a symlink, an executable file, a rename or copy, or a binary file.
+    `paths` is `git diff --cached -z --name-only --no-renames`, `summary` is `git diff --cached --summary`,
+    and `numstat` is `git diff --cached -z --numstat --no-renames`, where a binary file shows as `-\t-`."""
     problems = []
     for path in paths:
         if FORBIDDEN_PATH.search(path):
@@ -440,6 +442,8 @@ def staged_problems(paths: list[str], summary: str, numstat: list[str]) -> list[
             problems.append("a mode change")
         elif line.startswith(("create mode 120000", "delete mode 120000")):
             problems.append("a symlink")
+        elif line.startswith("create mode 100755"):
+            problems.append("an executable file")
         elif line.startswith(("create mode 160000", "delete mode 160000")):
             problems.append("a submodule")
         elif line.startswith(("rename ", "copy ")):
@@ -575,9 +579,9 @@ def main(argv: list[str] | None = None) -> int:
     leaks_parser = commands.add_parser("leaks", help="exit 1 and name the files listed in <list>, NUL-separated as `git diff -z` writes them, that hold the value of a named environment variable in any common encoding")
     leaks_parser.add_argument("list", type=Path)
     leaks_parser.add_argument("names", nargs="+", metavar="NAME")
-    patch_check = commands.add_parser("patch-check", help="exit 1 and say why when <patch> holds a binary file, a symlink, a mode change, a quoted path or a file the factory never changes")
+    patch_check = commands.add_parser("patch-check", help="exit 1 and say why when <patch> holds a binary file, a symlink, an executable file, a mode change, a quoted path or a file the factory never changes")
     patch_check.add_argument("patch", type=Path)
-    staged_check = commands.add_parser("staged-check", help="exit 1 and say why when the index git staged from a patch holds a file the factory never changes, a mode change, a symlink, a rename or a binary file")
+    staged_check = commands.add_parser("staged-check", help="exit 1 and say why when the index git staged from a patch holds a file the factory never changes, a mode change, a symlink, an executable file, a rename or a binary file")
     staged_check.add_argument("paths", type=Path, help="git diff --cached -z --name-only --no-renames")
     staged_check.add_argument("summary", type=Path, help="git diff --cached --summary")
     staged_check.add_argument("numstat", type=Path, help="git diff --cached -z --numstat --no-renames")

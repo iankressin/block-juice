@@ -1,13 +1,13 @@
 name: Analysis
 description: Ask for an on-chain analysis. A scope run reads it, computes a reference answer over a short window, and comments.
-labels: [scope]
+labels: [needs-triage]
 body:
   - type: markdown
     attributes:
       value: >-
-        Filing this form starts a scope run, which posts one comment: the oracle, the eval window, a reference
-        answer and a load estimate. Read it, edit the ticket or reply, and add `scope` to run it again. Add
-        `ready-for-agent` when the scope is right. docs/agents/factory.md has the whole loop.
+        Filing this form starts nothing. The repository owner reads the ticket and adds `scope` to start a scope
+        run, which posts one comment: the oracle, the eval window, a reference answer and a load estimate. Only
+        the owner's `scope` and `ready-for-agent` labels start a run. docs/agents/factory.md has the whole loop.
   - type: input
     id: question
     attributes:
