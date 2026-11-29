@@ -1,22 +1,66 @@
 """What conftest.py gives every test. Importing dbt.cli.main loads the nearest .env into the process, and so does bj's
-main(); without the environment fixture the warehouse settings they load reach every test, and the Postgres tests stop
-skipping and use that server."""
+main(); without the resets the warehouse settings they load reach every test, and the Postgres tests stop skipping and
+use that server."""
 
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 from pipeline import cli
 
-AT_IMPORT = "BJ_TEST_ENV_AT_IMPORT"
+CONFTEST = Path(__file__).with_name("conftest.py")
 IN_TEST = "BJ_TEST_ENV_IN_TEST"
 
-# What `import dbt.cli.main` does to the process while pytest collects the tests.
-os.environ[AT_IMPORT] = "loaded-while-collecting"
+# Three modules run under a copy of conftest.py in a pytest of their own, collected in this order. The first and the
+# last each set a value when imported, as `import dbt.cli.main` does. The asserts read locals, so a failure never
+# prints the whole environment and its secrets.
+MODULES = {
+    "test_a.py": """
+import os
+import pytest
+
+os.environ["BJ_PROBE_FIRST"] = "set-by-the-first-module"
 
 
-def test_no_test_sees_what_a_module_loaded_while_pytest_collected():
-    # Values read into locals, so a failure never prints the whole environment and its secrets.
-    value = os.environ.get(AT_IMPORT)
-    assert value is None
+@pytest.fixture(scope="module")
+def late():
+    return os.environ.get("BJ_PROBE_LAST")
+
+
+def test_a_module_fixture_sees_nothing_the_last_module_loaded(late):
+    assert late is None
+""",
+    "test_b.py": """
+import os
+
+SEEN = os.environ.get("BJ_PROBE_FIRST")
+
+
+def test_a_module_is_collected_without_what_an_earlier_one_loaded():
+    assert SEEN is None
+""",
+    "test_c.py": """
+import os
+
+os.environ["BJ_PROBE_LAST"] = "set-by-the-last-module"
+
+
+def test_nothing():
+    pass
+""",
+}
+
+
+def test_what_a_module_loads_while_pytest_collects_reaches_no_other_module_or_test(tmp_path):
+    (tmp_path / "conftest.py").write_text(CONFTEST.read_text())
+    for name, text in MODULES.items():
+        (tmp_path / name).write_text(text)
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(tmp_path)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=120,
+    )
+    assert run.returncode == 0, run.stdout[-2000:]
 
 
 def test_a_bj_command_loads_the_root_env_into_the_test_process(tmp_path, monkeypatch):

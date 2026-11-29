@@ -21,6 +21,12 @@ def pytest_collectstart(collector):
     reset_environment()
 
 
+def pytest_collection_finish(session):
+    """Resets once more after the last module's import, which may load a .env too. A module-scoped fixture sets up
+    before the `environment` fixture of its first test, so this is the reset it sees."""
+    reset_environment()
+
+
 @pytest.fixture(autouse=True)
 def environment():
     """Starts and ends each test with the environment pytest started with."""
