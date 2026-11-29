@@ -1,19 +1,36 @@
 """Who can start a factory run: the repository owner, by adding a label. Anyone can file an issue, and the labels
-an issue form applies count as the filer's."""
+an issue form applies count as the filer's. Which run a label starts: the ticket's `bug` label decides, so one
+label starts one run."""
 
 import re
+from collections import Counter
 from pathlib import Path
 
 import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
-WORKFLOWS = [REPO / ".github/workflows/factory-scope.yml", REPO / ".github/workflows/factory-build.yml"]
-CLAIM_IF = re.compile(r"github\.event\.label\.name == '([a-z-]+)' && github\.event\.sender\.login == github\.repository_owner")
+WORKFLOWS = [
+    REPO / ".github/workflows/factory-scope.yml",
+    REPO / ".github/workflows/factory-build.yml",
+    REPO / ".github/workflows/factory-core-scope.yml",
+    REPO / ".github/workflows/factory-core-build.yml",
+]
+FORMS = [REPO / ".github/ISSUE_TEMPLATE/analysis.yml", REPO / ".github/ISSUE_TEMPLATE/bug.yml"]
+CLAIM_IF = re.compile(
+    r"github\.event\.label\.name == '([a-z-]+)' && github\.event\.sender\.login == github\.repository_owner"
+    r" && (!?)contains\(github\.event\.issue\.labels\.\*\.name, 'bug'\)"
+)
 
 
 def jobs(path):
     return yaml.safe_load(path.read_text())["jobs"]
+
+
+def claim(path):
+    """The label that starts the workflow, and whether it takes a ticket labelled `bug` or one without it."""
+    label, negated = CLAIM_IF.fullmatch(jobs(path)["claim"]["if"]).groups()
+    return label, "analysis" if negated else "bug"
 
 
 @pytest.mark.parametrize("path", WORKFLOWS, ids=lambda path: path.name)
@@ -35,8 +52,19 @@ def test_the_model_reads_the_ticket_as_it_was_when_the_owner_added_the_label(pat
     assert 'issues/$ISSUE" >' not in scripts, "work fetches the issue again, so an edit after the label reaches the model"
 
 
-def test_filing_the_analysis_form_starts_no_factory_run():
-    starts = {CLAIM_IF.fullmatch(jobs(path)["claim"]["if"]).group(1) for path in WORKFLOWS}
-    form = yaml.safe_load((REPO / ".github/ISSUE_TEMPLATE/analysis.yml").read_text())
+def test_one_label_starts_one_run_on_a_ticket_of_either_kind():
+    starts = Counter(claim(path) for path in WORKFLOWS)
+    assert starts == {(label, kind): 1 for label in ("scope", "ready-for-agent") for kind in ("analysis", "bug")}
+
+
+@pytest.mark.parametrize("path", FORMS, ids=lambda path: path.name)
+def test_filing_a_form_starts_no_factory_run(path):
+    starts = {claim(workflow)[0] for workflow in WORKFLOWS}
     assert starts == {"scope", "ready-for-agent"}
-    assert not set(form.get("labels", [])) & starts
+    assert not set(yaml.safe_load(path.read_text()).get("labels", [])) & starts
+
+
+def test_the_bug_form_sends_its_ticket_to_the_core_runs_and_the_analysis_form_does_not():
+    labels = {path.name: set(yaml.safe_load(path.read_text())["labels"]) for path in FORMS}
+    assert "bug" in labels["bug.yml"]
+    assert "bug" not in labels["analysis.yml"]

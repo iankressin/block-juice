@@ -1,0 +1,50 @@
+name: Bug
+description: Report something BlockJuice does wrong. A scope run reproduces it as a failing test, and comments.
+labels: [needs-triage, bug]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Filing this form starts nothing. The repository owner reads the ticket and adds `scope` to start a scope
+        run, which reproduces the bug as one failing test and posts it in one comment. Only the owner's `scope`
+        and `ready-for-agent` labels start a run. docs/agents/factory.md has the whole loop.
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: What you saw, with the exact error or the wrong value.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What should happen
+      description: What you expected instead, and where the repo says so if it does (a README contract, a doc, a test).
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to see it
+      description: The command, its input and its output. The smaller the case, the better the test.
+      placeholder: |
+        pnpm -C ingestion generate-sources
+        git diff ingestion/sources.json
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where
+      description: The layer the bug is in, if you know.
+      options:
+        - ingestion
+        - transformation
+        - orchestration and the bj CLI
+        - not sure
+      default: 3
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+      description: The commit you saw it on, if you know. `git rev-parse --short HEAD` prints it.

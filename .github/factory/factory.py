@@ -1,9 +1,10 @@
 """The files that cross between the factory's runs and GitHub: the scope comment, the ticket the model
-reads, the verdict of the reference check, and the artifacts a run uploads.
+reads, the verdict of the reference check or of a core ticket's proof, and the artifacts a run uploads.
 
 The workflows run it as `uv run --project orchestration python factory.py <command>`. It reads JSON that
 `gh` wrote and the files the model wrote, and prints a comment, markdown or GITHUB_OUTPUT lines. It never
-calls GitHub. Exit codes: 0 done, 1 the input is not what the contract in docs/agents/factory.md says.
+calls GitHub. `proof-run` is the one command that starts anything: the test files of a proof.
+Exit codes: 0 done, 1 the input is not what the contract in docs/agents/factory.md says.
 """
 
 import argparse
@@ -13,6 +14,8 @@ import io
 import json
 import os
 import re
+import signal
+import subprocess
 import sys
 from collections import Counter
 from datetime import date, datetime
@@ -25,7 +28,7 @@ MARKER = "<!-- factory:scope -->"
 SLUG = re.compile(r"^[a-z0-9-]+$")
 # dbt and Postgres take these as column names without quoting or case folding.
 COLUMN = re.compile(r"^[a-z_][a-z0-9_]*$")
-FENCE = re.compile(r"^```(yaml|csv)\n(.*?)\n```$", re.MULTILINE | re.DOTALL)
+FENCE = re.compile(r"^```(yaml|csv|diff)\n(.*?)\n```$", re.MULTILINE | re.DOTALL)
 # A fenced block runs to its closing fence or, left open, to the end of the text, as GitHub renders it.
 ANY_FENCE = re.compile(r"(^```.*?(?:^```[^\n]*$|\Z))", re.MULTILINE | re.DOTALL)
 HTML_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
@@ -182,13 +185,14 @@ def latest_scope_comment(comments: list[dict], bot: str) -> dict | None:
     return None
 
 
-def scope_blocks(body: str) -> tuple[str, str]:
-    """The yaml and csv blocks of a scope comment. The last of each wins, so a block the prose quotes does not."""
+def scope_blocks(body: str, second: str = "csv") -> tuple[str, str]:
+    """The yaml block of a scope comment and its second block: csv for an analysis ticket's reference, diff for
+    a core ticket's proof. The last of each wins, so a block the prose quotes does not."""
     blocks = dict(FENCE.findall(normalized(body)))
-    missing = [lang for lang in ("yaml", "csv") if lang not in blocks]
+    missing = [lang for lang in ("yaml", second) if lang not in blocks]
     if missing:
         raise Invalid(f"the scope comment has no {' or '.join(missing)} block")
-    return blocks["yaml"] + "\n", blocks["csv"] + "\n"
+    return blocks["yaml"] + "\n", blocks[second] + "\n"
 
 
 def load_yaml(text: str, label: str) -> Any:
@@ -454,6 +458,239 @@ def staged_problems(paths: list[str], summary: str, numstat: list[str]) -> list[
     return sorted(set(problems))
 
 
+# Core tickets. A core ticket's scope comment carries its proof, a failing test as a patch, where an analysis
+# ticket's carries a reference. Bug is the one kind so far.
+KINDS = ("bug",)
+PLAIN_PATH = re.compile(r"^[A-Za-z0-9_./-]+$")
+# Where a proof's test files may live: where each package's `test` script and pytest look, so CI runs them
+# too. ingestion/lib globs src/**/*.test.ts, a source package src/*.test.ts, and pytest orchestration/tests.
+PROOF_TEST = re.compile(
+    r"^(?:ingestion/lib/src/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.test\.ts"
+    r"|ingestion/sources/[A-Za-z0-9_-]+/src/[A-Za-z0-9_.-]+\.test\.ts"
+    r"|orchestration/tests/test_[A-Za-z0-9_]+\.py)$"
+)
+# Test code and the helpers tests share, wherever they sit. A build run changes an existing one only when the
+# scope lists it.
+TEST_PATH = re.compile(r"^(?:ingestion/.*\.(?:test|fixture)\.ts|orchestration/tests/.*|transformation/tests/.*)$")
+# Files whose one job is to say how tests run. A new one changes what every old test does, so a build run
+# adds one, as it changes one, only when the scope lists it.
+TEST_CONFIG = re.compile(r"(?:^|/)(?:conftest\.py|pytest\.ini|tox\.ini|setup\.cfg|\.npmrc|\.pnpmfile\.cjs)$")
+# Files that help decide what the checks check, and do other work too. The PR body names each one a branch
+# adds, changes or deletes, for the reviewer. dbt keeps a model's unit tests in the model's yml.
+GUARD_PATH = re.compile(
+    r"(?:^|/)CLAUDE\.md$|^\.claude/skills/|^transformation/planted_bugs\.py$|(?:^|/)package\.json$"
+    r"|(?:^|/)tsconfig[^/]*\.json$|(?:^|/)pnpm-workspace\.yaml$|^mise\.toml$|^orchestration/pyproject\.toml$"
+    r"|^transformation/dbt_project\.yml$|^transformation/models/.*\.ya?ml$"
+)
+# GitHub takes 65,536 characters in a comment. The rest is room for the marker and the fences.
+COMMENT_MAX_CHARS = 60_000
+# verify runs each file twice inside an hour, with two installs: four files of five minutes fit.
+PROOF_TESTS_MAX = 4
+PROOF_TEST_TIMEOUT_S = 300
+GIT_TIMEOUT_S = 60
+ENDED = {
+    "passed": "passed",
+    "failed": "failed",
+    "error": "could not run",
+    "timeout": f"ran past {PROOF_TEST_TIMEOUT_S} s",
+    "missing": "is missing",
+}
+# What a step of a GitHub job writes to steer the job. The code under test gets none of them.
+RUNNER_FILES = ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY", "GH_TOKEN", "GITHUB_TOKEN")
+
+
+def is_repo_path(value: Any) -> bool:
+    return isinstance(value, str) and bool(PLAIN_PATH.match(value)) and not any(part in ("", ".", "..") for part in value.split("/"))
+
+
+def is_proof_test(value: Any) -> bool:
+    return isinstance(value, str) and bool(PROOF_TEST.match(value))
+
+
+def list_of(check: Callable[[Any], bool]) -> Callable[[Any], bool]:
+    return lambda value: isinstance(value, list) and all(map(check, value))
+
+
+# Every key a core ticket's scope.yaml needs, read by shape_errors as SCHEMA is.
+CORE_SCHEMA: dict[str, Any] = {
+    "slug": SCHEMA["slug"],
+    "kind": (one_of(*KINDS), " or ".join(KINDS)),
+    "summary": TEXT,
+    "cause": TEXT,
+    "proof": {
+        "tests": (
+            lambda v: bool(v) and list_of(is_proof_test)(v) and len(v) <= PROOF_TESTS_MAX,
+            f"a list of 1 to {PROOF_TESTS_MAX} test files: *.test.ts under ingestion/lib/src, or directly in "
+            "ingestion/sources/<package>/src, or orchestration/tests/test_*.py",
+        ),
+    },
+    "files": (list_of(is_repo_path), "a list of repo paths, maybe empty"),
+    "tests_may_change": (list_of(is_repo_path), "a list of repo paths, maybe empty"),
+    "open_questions": (list_of(is_text), "a list of questions, maybe empty"),
+    "duplicates": SCHEMA["duplicates"],
+}
+
+
+def patch_paths(patch: str) -> list[str]:
+    """The files git would touch if it applied the patch, by git's own reading. git also applies a plain
+    `---`/`+++` section that has no `diff --git` header, so a list read from those headers can miss a file."""
+    try:
+        done = subprocess.run(["git", "apply", "--numstat", "-z", "-"], input=patch.encode(), capture_output=True, timeout=GIT_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Invalid(f"could not run git apply --numstat: {error}") from None
+    if done.returncode != 0:
+        raise Invalid(f"git cannot read proof.patch: {' '.join(done.stderr.decode(errors='replace').split())}")
+    return [os.fsdecode(record.split(b"\t", 2)[-1]) for record in done.stdout.split(b"\0") if record]
+
+
+def proof_patch_errors(patch: str, tests: list[str]) -> list[str]:
+    """What is wrong with a proof's patch, one line each. It adds or changes the proof's test files and
+    nothing else: a patch that reached past them could carry the fix, or anything, into the build run. git
+    says which files the patch touches; the headers get a look of their own for what a path alone hides."""
+    if not patch.strip():
+        return ["proof.patch is empty"]
+    errors = [f"proof.patch holds {problem}" for problem in patch_problems(patch)]
+    # normalized() turns \r\n into \n when the comment is read back, which would change the test.
+    if "\r" in patch:
+        errors.append("proof.patch holds a carriage return")
+    if any(line.startswith(("deleted file mode", "rename from", "copy from")) for line in patch.splitlines()):
+        errors.append("proof.patch deletes, renames or copies a file")
+    try:
+        changed = set(patch_paths(patch))
+    except Invalid as error:
+        return sorted({*errors, str(error)})
+    extra, missing = sorted(changed - set(tests)), sorted(set(tests) - changed)
+    if extra:
+        errors.append(f"proof.patch changes files proof.tests does not name: {', '.join(extra)}")
+    if missing:
+        errors.append(f"proof.patch does not change {', '.join(missing)}")
+    return sorted(set(errors))
+
+
+def core_scope_errors(scope: Any, proof_patch: str) -> list[str]:
+    """What is wrong with a core ticket's scope and its proof, one line each; empty when they keep the contract."""
+    errors = shape_errors(scope, CORE_SCHEMA)
+    if errors:
+        return errors
+    tests, may_change = scope["proof"]["tests"], scope["tests_may_change"]
+    if len(set(tests)) != len(tests):
+        errors.append("proof.tests names a file twice")
+    not_tests = [path for path in may_change if not (TEST_PATH.match(path) or TEST_CONFIG.search(path))]
+    if not_tests:
+        errors.append(f"tests_may_change names files that are neither tests nor test settings: {', '.join(not_tests)}")
+    frozen = sorted(set(tests) & set(may_change))
+    if frozen:
+        errors.append(f"tests_may_change names a proof test, which a build run never edits: {', '.join(frozen)}")
+    return [*errors, *proof_patch_errors(proof_patch, tests)]
+
+
+def core_scope_comment(prose: str, scope_yaml: str, proof_patch: str, base: str) -> str:
+    """A core ticket's scope comment. Only newlines are trimmed from the patch: a blank context line is one
+    space, and git reads a patch that lost it as corrupt."""
+    checked = f"The scope run's `work` job ran the test on `{base}` and reports that it fails there. The build run proves it again."
+    newline = "\n"
+    return f"{MARKER}\n{prose.strip()}\n\n{checked}\n\n```yaml\n{scope_yaml.strip()}\n```\n\n```diff\n{proof_patch.strip(newline)}\n```\n"
+
+
+def proof_command(test: str) -> tuple[list[str], str]:
+    """The command that runs one proof test file and the folder under the checkout it runs in, as the root
+    CLAUDE.md gives them for one file."""
+    if test.endswith(".py"):
+        return ["uv", "run", "--project", "orchestration", "pytest", test], "."
+    package, file = test.split("/src/", 1)
+    return ["pnpm", "exec", "tsx", "--test", f"src/{file}"], package
+
+
+def ended(test: str, code: int) -> str:
+    """How a proof test file ended, from its command's exit code. pytest exits 1 when a test failed, and with
+    another code when it could not collect or run the file, which says nothing about the bug. `tsx --test`
+    exits 1 for both, so there any failure counts."""
+    if code == 0:
+        return "passed"
+    return "failed" if code == 1 or not test.endswith(".py") else "error"
+
+
+def proof_run(tree: Path, tests: list[str]) -> dict[str, str]:
+    """Runs each proof test file in the checkout at `tree` and says how it ended: passed, failed, error,
+    timeout or missing. What the tests print goes to stderr, for the job's log. Each command leads a process
+    group of its own, which ends with the command, so a test that runs too long takes its children with it
+    and none lives on into the next run. The tests get no file a step writes to steer its job, and no token."""
+    env = {name: value for name, value in os.environ.items() if name not in RUNNER_FILES}
+    results = {}
+    for test in tests:
+        if not (tree / test).is_file():
+            results[test] = "missing"
+            continue
+        command, folder = proof_command(test)
+        try:
+            process = subprocess.Popen(command, cwd=tree / folder, stdout=2, env=env, start_new_session=True)
+        except OSError as error:
+            raise Invalid(f"could not start {command[0]}: {error}") from None
+        try:
+            results[test] = ended(test, process.wait(timeout=PROOF_TEST_TIMEOUT_S))
+        except subprocess.TimeoutExpired:
+            results[test] = "timeout"
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+    return results
+
+
+def proof_verdict(tests: list[str], red: dict[str, str], green: dict[str, str] | None = None) -> tuple[str, str]:
+    """The kind of verdict and its detail, from how a proof's test files ended on the base (`red`) and on the
+    branch (`green`). `passed` only when every file failed on the base and passed on the branch. `not_run`
+    when one did not fail on the base: a test that passes before the fix proves nothing about it. `mismatch`
+    when one does not pass on the branch. Without `green` this is the scope run's half, the base alone."""
+
+    def others(results: dict[str, str], want: str) -> list[str]:
+        return [f"{test} {ENDED.get(results.get(test, ''), 'did not run')}" for test in tests if results.get(test) != want]
+
+    not_red = others(red, "failed")
+    if not_red:
+        return "not_run", "the scoped test must fail on the base, but " + ", ".join(not_red)
+    if green is None:
+        return "passed", f"{len(tests)} scoped test file(s) fail on the base"
+    not_green = others(green, "passed")
+    if not_green:
+        return "mismatch", "the scoped test must pass on the branch, but " + ", ".join(not_green)
+    return "passed", f"{len(tests)} scoped test file(s) fail on the base and pass on the branch"
+
+
+def shipped_proof_differences(tests: list[str], scoped: Path, shipped: Path) -> list[str]:
+    """How the proof's test files in the checkout `shipped` differ from those in `scoped`, the branch's base
+    with the scope's patch applied; empty when each ships byte for byte. The model can edit the test it must
+    pass, so trusted code compares the two as data."""
+    found = []
+    for test in tests:
+        want, got = scoped / test, shipped / test
+        if not want.is_file():
+            raise Invalid(f"{want} does not exist")
+        if got.is_symlink() or not got.is_file():
+            found.append(f"{test} is missing")
+        elif got.read_bytes() != want.read_bytes():
+            found.append(f"{test} differs from the scoped test")
+    return found
+
+
+def guard_changes(changes: list[tuple[str, str]], tests: list[str], may_change: list[str]) -> tuple[list[str], list[str]]:
+    """Of the files a branch touched since its base: the tests and test settings the scope does not let it
+    touch, then the guards it touched with leave. `changes` is `git diff --name-status --no-renames`, as
+    (status, path). A new test file weakens no check, but new test settings change what every old test
+    does, so those count when added too. The proof's own files are compared byte for byte elsewhere."""
+    unlisted, guards = [], []
+    for status, path in changes:
+        if path in tests:
+            continue
+        if TEST_CONFIG.search(path) or (status != "A" and TEST_PATH.match(path)):
+            (guards if path in may_change else unlisted).append(path)
+        elif GUARD_PATH.search(path):
+            guards.append(path)
+    return sorted(unlisted), sorted(guards)
+
+
 def scrub(folder: Path, secrets: list[str]) -> int:
     """Replaces each secret with *** in every file under folder, and counts the files it changed. Artifacts
     of a public repo are open to any signed-in user, and an error the model saw can quote a URL with its key."""
@@ -497,6 +734,17 @@ def check(scope_yaml: str, reference_csv: str) -> dict:
     if errors:
         raise Invalid("the scope breaks the contract:\n" + "\n".join(f"- {e}" for e in errors))
     return scope
+
+
+def reads_back(comment: str, second: str, scope_yaml: str, block: str) -> None:
+    """Raises unless a build run would read from `comment` the very blocks that were checked. The prose is
+    the model's, and an open fence in it can swallow the real yaml block and leave one of its own to be read."""
+    try:
+        same = scope_blocks(comment, second) == (scope_yaml.strip() + "\n", block.strip("\n") + "\n")
+    except Invalid:
+        same = False
+    if not same:
+        raise Invalid("comment.md breaks the scope comment: its yaml and last block no longer read back as the files that were checked")
 
 
 def comment_command(folder: Path) -> str:
@@ -548,6 +796,93 @@ def reference_check_command(scope_dir: Path, folder: Path) -> str:
     return f"status=failed\nkind=mismatch\ndetail={one_line('; '.join(found))}\n" if found else ""
 
 
+def core_check(scope_yaml: str, proof_patch: str) -> dict:
+    scope = load_yaml(scope_yaml, "scope.yaml")
+    errors = core_scope_errors(scope, proof_patch)
+    if errors:
+        raise Invalid("the scope breaks the contract:\n" + "\n".join(f"- {e}" for e in errors))
+    return scope
+
+
+def core_scope(scope_dir: Path) -> dict:
+    return core_check(read_text(scope_dir / "scope.yaml"), read_text(scope_dir / "proof.patch"))
+
+
+def core_tests_command(scope_file: Path) -> str:
+    """proof.tests, one path a line. The scope run's workflow reads it to cut the patch, so it checks that one
+    key and nothing else: the patch the whole check needs does not exist yet."""
+    scope = load_yaml(read_text(scope_file), "scope.yaml")
+    errors = shape_errors(scope, {"proof": CORE_SCHEMA["proof"]})
+    if errors:
+        raise Invalid("the scope breaks the contract:\n" + "\n".join(f"- {e}" for e in errors))
+    return "".join(f"{test}\n" for test in scope["proof"]["tests"])
+
+
+def core_comment_command(folder: Path, base: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{7,40}", base):
+        raise Invalid(f"--base must be a commit id, not {base!r}")
+    scope_yaml, proof_patch = read_text(folder / "scope.yaml"), read_text(folder / "proof.patch")
+    prose = read_text(folder / "comment.md")
+    if not prose.strip():
+        raise Invalid(f"{folder / 'comment.md'} is empty")
+    core_check(scope_yaml, proof_patch)
+    # The human reads the test in this comment, so the prose above it must not hide or garble it: GitHub
+    # drops everything after an open HTML comment, and an open fence turns what follows into its own text.
+    if "<!--" in prose:
+        raise Invalid(f"{folder / 'comment.md'} holds an HTML comment, which could hide the test from the reader")
+    if sum(1 for line in prose.splitlines() if line.lstrip().startswith(("```", "~~~"))) % 2:
+        raise Invalid(f"{folder / 'comment.md'} leaves a code fence open")
+    comment = core_scope_comment(prose, scope_yaml, proof_patch, base)
+    reads_back(comment, "diff", scope_yaml, proof_patch)
+    if len(comment) > COMMENT_MAX_CHARS:
+        raise Invalid(f"the scope comment is {len(comment)} characters and one comment holds {COMMENT_MAX_CHARS}: shorten the test or the prose")
+    return comment
+
+
+def core_extract_command(comments_path: Path, bot: str, folder: Path) -> str:
+    comment = latest_scope_comment(read_json(comments_path), bot)
+    if comment is None:
+        raise Invalid(f"the ticket has no scope comment from {bot}")
+    scope_yaml, proof_patch = scope_blocks(comment["body"], "diff")
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "scope.yaml").write_text(scope_yaml, encoding="utf-8")
+    (folder / "proof.patch").write_text(proof_patch, encoding="utf-8")
+    scope = core_check(scope_yaml, proof_patch)
+    return f"slug={scope['slug']}\nkind={scope['kind']}\nopen_questions={len(scope['open_questions'])}\n"
+
+
+def read_results(path: Path) -> dict[str, str]:
+    """What proof-run printed: one test file and how it ended a line, with a tab between."""
+    return dict(line.split("\t", 1) for line in read_text(path).splitlines() if "\t" in line)
+
+
+def proof_run_command(scope_dir: Path, tree: Path) -> str:
+    results = proof_run(tree, core_scope(scope_dir)["proof"]["tests"])
+    return "".join(f"{test}\t{result}\n" for test, result in results.items())
+
+
+def proof_verdict_command(scope_dir: Path, red_file: Path, green_file: Path | None = None) -> str:
+    tests = core_scope(scope_dir)["proof"]["tests"]
+    kind, detail = proof_verdict(tests, read_results(red_file), read_results(green_file) if green_file else None)
+    return f"status={'passed' if kind == 'passed' else 'failed'}\nkind={kind}\ndetail={one_line(detail)}\n"
+
+
+def proof_check_command(scope_dir: Path, scoped: Path, shipped: Path, changes_file: Path) -> str:
+    scope = core_scope(scope_dir)
+    if not changes_file.is_file():
+        raise Invalid(f"{changes_file} does not exist")
+    fields = [os.fsdecode(part) for part in changes_file.read_bytes().split(b"\0") if part]
+    if len(fields) % 2:
+        raise Invalid(f"{changes_file} is not `git diff -z --name-status --no-renames` output")
+    tests = scope["proof"]["tests"]
+    unlisted, guards = guard_changes(list(zip(fields[::2], fields[1::2])), tests, scope["tests_may_change"])
+    found = shipped_proof_differences(tests, scoped, shipped)
+    if unlisted:
+        found.append(f"the branch changes tests the scope does not list: {', '.join(unlisted)}")
+    output = f"guards={one_line(', '.join(guards) or 'none')}\n"
+    return output + (f"status=failed\nkind=mismatch\ndetail={one_line('; '.join(found))}\n" if found else "")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="factory.py", description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -574,6 +909,31 @@ def main(argv: list[str] | None = None) -> int:
     )
     reference_parser.add_argument("scope_dir", type=Path)
     reference_parser.add_argument("answer_dir", type=Path)
+    core_tests = commands.add_parser("core-tests", help="print proof.tests from a core ticket's <scope.yaml>, one path a line")
+    core_tests.add_argument("scope", type=Path)
+    core_comment = commands.add_parser("core-comment", help="check comment.md, scope.yaml and proof.patch in <dir>, then print a core ticket's scope comment")
+    core_comment.add_argument("dir", type=Path)
+    core_comment.add_argument("--base", required=True, help="the commit the workflow ran the proof on")
+    core_extract = commands.add_parser("core-extract", help="write the latest scope comment's scope.yaml and proof.patch to <dir>, check them, print slug=, kind= and open_questions=")
+    core_extract.add_argument("comments", type=Path, help="the ticket's comments, from gh api --paginate --slurp")
+    core_extract.add_argument("bot", help="the App's login, <app-slug>[bot]")
+    core_extract.add_argument("dir", type=Path)
+    proof_run_parser = commands.add_parser("proof-run", help="run the proof's test files, named by scope.yaml in <scope-dir>, in the checkout <tree>; print each file and passed, failed, timeout or missing")
+    proof_run_parser.add_argument("scope_dir", type=Path)
+    proof_run_parser.add_argument("tree", type=Path)
+    proof_verdict_parser = commands.add_parser("proof-verdict", help="print status=, kind= (passed, mismatch or not_run) and detail= from what proof-run printed on the base and, when given, on the branch")
+    proof_verdict_parser.add_argument("scope_dir", type=Path)
+    proof_verdict_parser.add_argument("red", type=Path, help="proof-run's output on the base with the scoped test")
+    proof_verdict_parser.add_argument("green", type=Path, nargs="?", help="proof-run's output on the branch")
+    proof_check_parser = commands.add_parser(
+        "proof-check",
+        help="print guards=, and status=, kind=mismatch and detail= when a proof test file in <shipped> differs from "
+        "the one in <scoped>, or when <changes> names an existing test the scope does not list",
+    )
+    proof_check_parser.add_argument("scope_dir", type=Path)
+    proof_check_parser.add_argument("scoped", type=Path, help="a checkout of the branch's base with proof.patch applied")
+    proof_check_parser.add_argument("shipped", type=Path, help="a checkout of the branch as the run will push it")
+    proof_check_parser.add_argument("changes", type=Path, help="git diff -z --name-status --no-renames, from the branch's base")
     model_error_parser = commands.add_parser("model-error", help="print the error a Claude Code run ended with, from its execution log, or nothing")
     model_error_parser.add_argument("execution_file", type=Path)
     leaks_parser = commands.add_parser("leaks", help="exit 1 and name the files listed in <list>, NUL-separated as `git diff -z` writes them, that hold the value of a named environment variable in any common encoding")
@@ -600,6 +960,18 @@ def main(argv: list[str] | None = None) -> int:
             output = verdict_command(args.answer, args.since, args.stderr)
         elif args.command == "reference-check":
             output = reference_check_command(args.scope_dir, args.answer_dir)
+        elif args.command == "core-tests":
+            output = core_tests_command(args.scope)
+        elif args.command == "core-comment":
+            output = core_comment_command(args.dir, args.base)
+        elif args.command == "core-extract":
+            output = core_extract_command(args.comments, args.bot, args.dir)
+        elif args.command == "proof-run":
+            output = proof_run_command(args.scope_dir, args.tree)
+        elif args.command == "proof-verdict":
+            output = proof_verdict_command(args.scope_dir, args.red, args.green)
+        elif args.command == "proof-check":
+            output = proof_check_command(args.scope_dir, args.scoped, args.shipped, args.changes)
         elif args.command == "model-error":
             output = model_error(args.execution_file)
         elif args.command == "leaks":
