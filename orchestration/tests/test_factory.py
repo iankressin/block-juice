@@ -807,12 +807,34 @@ def test_the_proof_passes_only_when_the_scoped_test_fails_on_the_base_and_passes
     assert capsys.readouterr().out == output
 
 
+@pytest.mark.parametrize(
+    ("red", "green", "output"),
+    [
+        ({PROOF_TEST: "passed"}, {PROOF_TEST: "passed"}, "status=passed\nkind=passed\ndetail=1 proof test file(s) pass on the base and on the branch\n"),
+        ({PROOF_TEST: "failed"}, {PROOF_TEST: "passed"}, f"status=failed\nkind=not_run\ndetail=the proof tests must pass on the base, but {PROOF_TEST} failed\n"),
+        ({PROOF_TEST: "error"}, {PROOF_TEST: "passed"}, f"status=failed\nkind=not_run\ndetail=the proof tests must pass on the base, but {PROOF_TEST} could not run\n"),
+        ({PROOF_TEST: "passed"}, {PROOF_TEST: "failed"}, f"status=failed\nkind=mismatch\ndetail=the proof tests must pass on the branch, but {PROOF_TEST} failed\n"),
+        ({PROOF_TEST: "passed"}, {PROOF_TEST: "missing"}, f"status=failed\nkind=mismatch\ndetail=the proof tests must pass on the branch, but {PROOF_TEST} is missing\n"),
+        ({PROOF_TEST: "passed"}, {PROOF_TEST: "timeout"}, f"status=failed\nkind=not_run\ndetail=the proof tests could not run on the branch: {PROOF_TEST} ran past 300 s\n"),
+        ({PROOF_TEST: "passed"}, None, "status=passed\nkind=passed\ndetail=1 proof test file(s) pass on the base\n"),
+        ({PROOF_TEST: "failed"}, None, f"status=failed\nkind=not_run\ndetail=the proof tests must pass on the base, but {PROOF_TEST} failed\n"),
+    ],
+)
+def test_a_refactor_passes_only_when_its_proof_tests_pass_on_the_base_and_on_the_branch(tmp_path, capsys, red, green, output):
+    scope = core_scope_output(tmp_path / "scope", scope=REFACTOR_SCOPE, patch=None)
+    argv = ["proof-verdict", str(scope), str(results_file(tmp_path / "red.tsv", red))]
+    if green is not None:
+        argv.append(str(results_file(tmp_path / "green.tsv", green)))
+    assert factory.main(argv) == 0
+    assert capsys.readouterr().out == output
+
+
 OLD_TEST = "ingestion/lib/src/source.test.ts"
 SCOPED_TEST = 'test("orders names by code point", () => {});\n'
 
 
-def proof_check(tmp_path, capsys, shipped_test=SCOPED_TEST, changes=(), scope=CORE_SCOPE):
-    scope_dir = core_scope_output(tmp_path / "scope", scope=scope)
+def proof_check(tmp_path, capsys, shipped_test=SCOPED_TEST, changes=(), scope=CORE_SCOPE, patch=PROOF_PATCH):
+    scope_dir = core_scope_output(tmp_path / "scope", scope=scope, patch=patch)
     for tree, text in (("scoped", SCOPED_TEST), ("shipped", shipped_test)):
         (tmp_path / tree / PROOF_TEST).parent.mkdir(parents=True, exist_ok=True)
         if text is not None:
@@ -894,6 +916,18 @@ def test_the_guards_a_branch_touches_with_leave_are_named_for_the_reviewer(tmp_p
         f"{OLD_TEST}, ingestion/tsconfig.base.json, orchestration/conftest.py, transformation/models/marts/dex/_dex__models.yml, "
         "transformation/planted_bugs.py\n"
     )
+
+
+def test_a_refactor_may_not_change_a_proof_test_the_scope_does_not_list(tmp_path, capsys):
+    code, out = proof_check(tmp_path, capsys, shipped_test=SCOPED_TEST + "// edited\n", changes=[("M", PROOF_TEST)], scope=REFACTOR_SCOPE, patch=None)
+    assert code == 0
+    assert out == f"guards=none\nstatus=failed\nkind=mismatch\ndetail=the branch changes tests the scope does not list: {PROOF_TEST}\n"
+
+
+def test_a_proof_test_a_refactor_lists_is_named_for_the_reviewer(tmp_path, capsys):
+    scope = REFACTOR_SCOPE.replace("tests_may_change: []", f"tests_may_change: [{PROOF_TEST}]")
+    code, out = proof_check(tmp_path, capsys, shipped_test=SCOPED_TEST + "// edited\n", changes=[("M", PROOF_TEST)], scope=scope, patch=None)
+    assert (code, out) == (0, f"guards={PROOF_TEST}\n")
 
 
 # The prose is the model's. It must not change what a build run reads, or what the human sees.

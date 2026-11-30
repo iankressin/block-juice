@@ -682,29 +682,37 @@ def proof_run(tree: Path, tests: list[str]) -> dict[str, str]:
     return results
 
 
-def proof_verdict(tests: list[str], red: dict[str, str], green: dict[str, str] | None = None) -> tuple[str, str]:
+# By a core ticket's kind, how each proof test file must end on the base, and what a verdict calls the tests.
+# A bug's test must fail there, since one that passes before the fix proves nothing about it. A refactor's
+# must pass there and on the branch, which shows the code still does what it did.
+PROOFS: dict[str, tuple[str, str]] = {"bug": ("failed", "the scoped test"), "refactor": ("passed", "the proof tests")}
+
+
+def proof_verdict(tests: list[str], red: dict[str, str], green: dict[str, str] | None = None, kind: str = "bug") -> tuple[str, str]:
     """The kind of verdict and its detail, from how a proof's test files ended on the base (`red`) and on the
-    branch (`green`). `passed` only when every file failed on the base and passed on the branch. `not_run`
-    when one did not fail on the base: a test that passes before the fix proves nothing about it. `mismatch`
-    when one fails or is missing on the branch. `not_run` again when one could not run there, by an error, a
-    timeout or no result: that leaves the fix unproven, not wrong. Without `green` this is the scope run's
-    half, the base alone."""
+    branch (`green`), for a ticket of `kind`. `passed` only when every file ended on the base as PROOFS says
+    and passed on the branch. `not_run` when one did not end on the base that way. `mismatch` when one fails
+    or is missing on the branch. `not_run` again when one could not run there, by an error, a timeout or no
+    result: that leaves the change unproven, not wrong. Without `green` this is the scope run's half, the
+    base alone."""
 
     def others(results: dict[str, str], want: str) -> list[str]:
         return [f"{test} {ENDED.get(results.get(test, ''), 'did not run')}" for test in tests if results.get(test) != want]
 
-    not_red = others(red, "failed")
+    on_base, name = PROOFS[kind]
+    not_red = others(red, on_base)
     if not_red:
-        return "not_run", "the scoped test must fail on the base, but " + ", ".join(not_red)
+        return "not_run", f"{name} must {on_base.removesuffix('ed')} on the base, but " + ", ".join(not_red)
+    passing = f"{len(tests)} scoped test file(s) fail on the base" if kind == "bug" else f"{len(tests)} proof test file(s) pass on the base"
     if green is None:
-        return "passed", f"{len(tests)} scoped test file(s) fail on the base"
+        return "passed", passing
     wrong = [f"{test} {ENDED[green[test]]}" for test in tests if green.get(test) in ("failed", "missing")]
     if wrong:
-        return "mismatch", "the scoped test must pass on the branch, but " + ", ".join(wrong)
+        return "mismatch", f"{name} must pass on the branch, but " + ", ".join(wrong)
     unknown = others(green, "passed")
     if unknown:
-        return "not_run", "the scoped test could not run on the branch: " + ", ".join(unknown)
-    return "passed", f"{len(tests)} scoped test file(s) fail on the base and pass on the branch"
+        return "not_run", f"{name} could not run on the branch: " + ", ".join(unknown)
+    return "passed", passing + (" and pass on the branch" if kind == "bug" else " and on the branch")
 
 
 def shipped_proof_differences(tests: list[str], scoped: Path, shipped: Path) -> list[str]:
@@ -727,8 +735,8 @@ def guard_changes(changes: list[tuple[str, str]], tests: list[str], may_change: 
     """Of the files a branch touched since its base: the tests and test settings the scope does not let it
     touch, then the guards it touched with leave. `changes` is `git diff --name-status --no-renames`, as
     (status, path). A new test file weakens no check. New test settings, and any other new file in a test
-    folder, can change what every old test does, so those count when added too. The proof's own files are
-    compared byte for byte elsewhere."""
+    folder, can change what every old test does, so those count when added too. It skips `tests`, a bug's
+    proof files, which are compared byte for byte elsewhere."""
     unlisted, guards = [], []
     for status, path in changes:
         if path in tests:
@@ -948,8 +956,8 @@ def proof_run_command(scope_dir: Path, tree: Path) -> str:
 
 
 def proof_verdict_command(scope_dir: Path, red_file: Path, green_file: Path | None = None) -> str:
-    tests = core_scope(scope_dir)["proof"]["tests"]
-    kind, detail = proof_verdict(tests, read_results(red_file), read_results(green_file) if green_file else None)
+    scope = core_scope(scope_dir)
+    kind, detail = proof_verdict(scope["proof"]["tests"], read_results(red_file), read_results(green_file) if green_file else None, scope["kind"])
     return f"status={'passed' if kind == 'passed' else 'failed'}\nkind={kind}\ndetail={one_line(detail)}\n"
 
 
@@ -961,8 +969,11 @@ def proof_check_command(scope_dir: Path, scoped: Path, shipped: Path, changes_fi
     if len(fields) % 2:
         raise Invalid(f"{changes_file} is not `git diff -z --name-status --no-renames` output")
     tests = scope["proof"]["tests"]
-    unlisted, guards = guard_changes(list(zip(fields[::2], fields[1::2])), tests, scope["tests_may_change"])
-    found = shipped_proof_differences(tests, scoped, shipped)
+    # A refactor's proof tests are old tests like any other, which only tests_may_change lets the branch touch,
+    # and no patch made a copy to hold them to.
+    refactor = scope["kind"] == "refactor"
+    unlisted, guards = guard_changes(list(zip(fields[::2], fields[1::2])), [] if refactor else tests, scope["tests_may_change"])
+    found = [] if refactor else shipped_proof_differences(tests, scoped, shipped)
     if unlisted:
         found.append(f"the branch changes tests the scope does not list: {', '.join(unlisted)}")
     output = f"guards={one_line(', '.join(guards) or 'none')}\n"
@@ -1013,7 +1024,7 @@ def main(argv: list[str] | None = None) -> int:
     proof_verdict_parser.add_argument("green", type=Path, nargs="?", help="proof-run's output on the branch")
     proof_check_parser = commands.add_parser(
         "proof-check",
-        help="print guards=, and status=, kind=mismatch and detail= when a proof test file in <shipped> differs from "
+        help="print guards=, and status=, kind=mismatch and detail= when a bug's proof test file in <shipped> differs from "
         "the one in <scoped>, or when <changes> names an existing test the scope does not list",
     )
     proof_check_parser.add_argument("scope_dir", type=Path)
