@@ -186,14 +186,15 @@ def latest_scope_comment(comments: list[dict], bot: str) -> dict | None:
     return None
 
 
-def scope_blocks(body: str, second: str = "csv") -> tuple[str, str]:
+def scope_blocks(body: str, second: str | None = "csv") -> tuple[str, str]:
     """The yaml block of a scope comment and its second block: csv for an analysis ticket's reference, diff for
-    a core ticket's proof. The last of each wins, so a block the prose quotes does not."""
+    a bug's proof, and none for a refactor's, whose second reads as "". The last of each wins, so a block the
+    prose quotes does not."""
     blocks = dict(FENCE.findall(normalized(body)))
-    missing = [lang for lang in ("yaml", second) if lang not in blocks]
+    missing = [lang for lang in ("yaml", second) if lang and lang not in blocks]
     if missing:
         raise Invalid(f"the scope comment has no {' or '.join(missing)} block")
-    return blocks["yaml"] + "\n", blocks[second] + "\n"
+    return blocks["yaml"] + "\n", blocks[second] + "\n" if second else ""
 
 
 def load_yaml(text: str, label: str) -> Any:
@@ -459,9 +460,9 @@ def staged_problems(paths: list[str], summary: str, numstat: list[str]) -> list[
     return sorted(set(problems))
 
 
-# Core tickets. A core ticket's scope comment carries its proof, a failing test as a patch, where an analysis
-# ticket's carries a reference. Bug is the one kind so far.
-KINDS = ("bug",)
+# Core tickets. A bug's scope comment carries its proof, a failing test as a patch, where an analysis ticket's
+# carries a reference. A refactor's proof is tests that exist and pass, so its comment carries no patch.
+KINDS = ("bug", "refactor")
 PLAIN_PATH = re.compile(r"^[A-Za-z0-9_./-]+$")
 # Where a proof's test files may live: where each package's `test` script and pytest look, so CI runs them
 # too. ingestion/lib globs src/**/*.test.ts, a source package src/*.test.ts, and pytest orchestration/tests.
@@ -517,12 +518,11 @@ def list_of(check: Callable[[Any], bool]) -> Callable[[Any], bool]:
     return lambda value: isinstance(value, list) and all(map(check, value))
 
 
-# Every key a core ticket's scope.yaml needs, read by shape_errors as SCHEMA is.
-CORE_SCHEMA: dict[str, Any] = {
+# The keys every core ticket's scope.yaml needs, read by shape_errors as SCHEMA is, and the keys its kind adds.
+CORE_KEYS: dict[str, Any] = {
     "slug": SCHEMA["slug"],
     "kind": (one_of(*KINDS), " or ".join(KINDS)),
     "summary": TEXT,
-    "cause": TEXT,
     "proof": {
         "tests": (
             lambda v: bool(v) and list_of(is_proof_test)(v) and len(v) <= PROOF_TESTS_MAX,
@@ -534,6 +534,13 @@ CORE_SCHEMA: dict[str, Any] = {
     "tests_may_change": (list_of(is_repo_path), "a list of repo paths, maybe empty"),
     "open_questions": (list_of(is_text), "a list of questions, maybe empty"),
     "duplicates": SCHEMA["duplicates"],
+}
+KIND_KEYS: dict[str, dict[str, Any]] = {
+    "bug": {"cause": TEXT},
+    "refactor": {
+        "stays": TEXT,
+        "contract_changes": (list_of(lambda v: is_repo_path(v) and v.split("/")[-1] == "README.md"), "a list of README.md paths, maybe empty"),
+    },
 }
 
 
@@ -585,7 +592,12 @@ def proof_patch_errors(patch: str, tests: list[str]) -> list[str]:
 
 def core_scope_errors(scope: Any, proof_patch: str) -> list[str]:
     """What is wrong with a core ticket's scope and its proof, one line each; empty when they keep the contract."""
-    errors = shape_errors(scope, CORE_SCHEMA)
+    # The kind says which other keys the scope needs, so it is checked alone first.
+    errors = shape_errors(scope, {"kind": CORE_KEYS["kind"]})
+    if errors:
+        return errors
+    kind = scope["kind"]
+    errors = shape_errors(scope, {**CORE_KEYS, **KIND_KEYS[kind]})
     if errors:
         return errors
     tests, may_change = scope["proof"]["tests"], scope["tests_may_change"]
@@ -594,18 +606,27 @@ def core_scope_errors(scope: Any, proof_patch: str) -> list[str]:
     not_tests = [path for path in may_change if not (TEST_PATH.match(path) or TEST_CONFIG.search(path) or NEW_SETTINGS.search(path))]
     if not_tests:
         errors.append(f"tests_may_change names files that are neither tests nor test settings: {', '.join(not_tests)}")
+    if kind == "refactor":
+        # A refactor's proof tests exist on the base, so no patch adds them. Each is an old test like any other,
+        # which the scope may list when a path or a name it calls moves.
+        return [*errors, "a refactor's scope carries no proof.patch"] if proof_patch else errors
     frozen = sorted(set(tests) & set(may_change))
     if frozen:
         errors.append(f"tests_may_change names a proof test, which a build run never edits: {', '.join(frozen)}")
     return [*errors, *proof_patch_errors(proof_patch, tests)]
 
 
-def core_scope_comment(prose: str, scope_yaml: str, proof_patch: str, base: str) -> str:
-    """A core ticket's scope comment. Only newlines are trimmed from the patch: a blank context line is one
-    space, and git reads a patch that lost it as corrupt."""
-    checked = f"The scope run's `work` job ran the test on `{base}` and reports that it fails there. The build run proves it again."
+def core_scope_comment(prose: str, scope_yaml: str, proof_patch: str, base: str, kind: str) -> str:
+    """A core ticket's scope comment, with a bug's proof as a diff block and a refactor's as no block at all.
+    Only newlines are trimmed from the patch: a blank context line is one space, and git reads a patch that
+    lost it as corrupt."""
     newline = "\n"
-    return f"{MARKER}\n{prose.strip()}\n\n{checked}\n\n```yaml\n{scope_yaml.strip()}\n```\n\n```diff\n{proof_patch.strip(newline)}\n```\n"
+    if kind == "refactor":
+        checked, proof = f"The scope run's `work` job ran the proof tests on `{base}` and reports that they pass there.", ""
+    else:
+        checked = f"The scope run's `work` job ran the test on `{base}` and reports that it fails there."
+        proof = f"\n```diff\n{proof_patch.strip(newline)}\n```\n"
+    return f"{MARKER}\n{prose.strip()}\n\n{checked} The build run proves it again.\n\n```yaml\n{scope_yaml.strip()}\n```\n{proof}"
 
 
 def proof_command(test: str) -> tuple[list[str], str]:
@@ -781,11 +802,12 @@ def open_fence(text: str) -> bool:
     return opened is not None
 
 
-def reads_back(comment: str, second: str, scope_yaml: str, block: str) -> None:
+def reads_back(comment: str, second: str | None, scope_yaml: str, block: str) -> None:
     """Raises unless a build run would read from `comment` the very blocks that were checked. The prose is
-    the model's, and an open fence in it can swallow the real yaml block and leave one of its own to be read."""
+    the model's, and an open fence in it can swallow the real yaml block and leave one of its own to be read.
+    With no second block, the build run reads `block` as "", so it must be empty."""
     try:
-        same = scope_blocks(comment, second) == (scope_yaml.strip() + "\n", block.strip("\n") + "\n")
+        same = scope_blocks(comment, second) == (scope_yaml.strip() + "\n", block.strip("\n") + "\n" if second else block)
     except Invalid:
         same = False
     if not same:
@@ -851,15 +873,21 @@ def core_check(scope_yaml: str, proof_patch: str) -> dict:
     return scope
 
 
+def read_patch(folder: Path) -> str:
+    """proof.patch in `folder`, or "" when there is none: a refactor's proof adds no test, so nothing writes one."""
+    path = folder / "proof.patch"
+    return read_text(path) if path.is_file() else ""
+
+
 def core_scope(scope_dir: Path) -> dict:
-    return core_check(read_text(scope_dir / "scope.yaml"), read_text(scope_dir / "proof.patch"))
+    return core_check(read_text(scope_dir / "scope.yaml"), read_patch(scope_dir))
 
 
 def core_tests_command(scope_file: Path) -> str:
     """proof.tests, one path a line. The scope run's workflow reads it to cut the patch, so it checks that one
     key and nothing else: the patch the whole check needs does not exist yet."""
     scope = load_yaml(read_text(scope_file), "scope.yaml")
-    errors = shape_errors(scope, {"proof": CORE_SCHEMA["proof"]})
+    errors = shape_errors(scope, {"proof": CORE_KEYS["proof"]})
     if errors:
         raise Invalid("the scope breaks the contract:\n" + "\n".join(f"- {e}" for e in errors))
     return "".join(f"{test}\n" for test in scope["proof"]["tests"])
@@ -868,19 +896,19 @@ def core_tests_command(scope_file: Path) -> str:
 def core_comment_command(folder: Path, base: str) -> str:
     if not re.fullmatch(r"[0-9a-f]{7,40}", base):
         raise Invalid(f"--base must be a commit id, not {base!r}")
-    scope_yaml, proof_patch = read_text(folder / "scope.yaml"), read_text(folder / "proof.patch")
+    scope_yaml, proof_patch = read_text(folder / "scope.yaml"), read_patch(folder)
     prose = read_text(folder / "comment.md")
     if not prose.strip():
         raise Invalid(f"{folder / 'comment.md'} is empty")
-    core_check(scope_yaml, proof_patch)
+    kind = core_check(scope_yaml, proof_patch)["kind"]
     # The human reads the test in this comment, so the prose above it must not hide or garble it: GitHub
     # drops everything after an open HTML comment, and an open fence turns what follows into its own text.
     if "<!--" in prose:
         raise Invalid(f"{folder / 'comment.md'} holds an HTML comment, which could hide the test from the reader")
     if open_fence(prose):
         raise Invalid(f"{folder / 'comment.md'} leaves a code fence open")
-    comment = core_scope_comment(prose, scope_yaml, proof_patch, base)
-    reads_back(comment, "diff", scope_yaml, proof_patch)
+    comment = core_scope_comment(prose, scope_yaml, proof_patch, base, kind)
+    reads_back(comment, None if kind == "refactor" else "diff", scope_yaml, proof_patch)
     if len(comment) > COMMENT_MAX_CHARS:
         raise Invalid(f"the scope comment is {len(comment)} characters and one comment holds {COMMENT_MAX_CHARS}: shorten the test or the prose")
     return comment
@@ -890,7 +918,12 @@ def core_extract_command(comments_path: Path, bot: str, folder: Path) -> str:
     comment = latest_scope_comment(read_json(comments_path), bot)
     if comment is None:
         raise Invalid(f"the ticket has no scope comment from {bot}")
-    scope_yaml, proof_patch = scope_blocks(comment["body"], "diff")
+    scope_yaml = scope_blocks(comment["body"], None)[0]
+    parsed = load_yaml(scope_yaml, "scope.yaml")
+    # Only a refactor's comment has no diff block, so a diff in its prose is the model's text, not a proof.
+    # Any other comment, an analysis ticket's too, still fails for want of one.
+    refactor = isinstance(parsed, dict) and parsed.get("kind") == "refactor"
+    proof_patch = "" if refactor else scope_blocks(comment["body"], "diff")[1]
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "scope.yaml").write_text(scope_yaml, encoding="utf-8")
     (folder / "proof.patch").write_text(proof_patch, encoding="utf-8")
