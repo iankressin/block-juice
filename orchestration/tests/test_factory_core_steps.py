@@ -1,6 +1,7 @@
 """The core workflows' own step scripts, replayed as the runner runs them. A ticket's kind label picks what each
 step does, so the replay runs each step on a ticket of each kind."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -115,10 +116,23 @@ def claim_step(tmp_path, workflow, labels):
     return outputs
 
 
+def blob_id(text):
+    """The id `git hash-object` gives a file that holds `text`."""
+    data = text.encode()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
 def read_scope_step(tmp_path, comment_kind, ticket_kind):
     """Runs the build run's "Read the scope comment" on ticket 12, labelled `ticket_kind`, whose newest scope
     comment from the App is of `comment_kind`. Returns the step's outputs and exit code."""
     body = factory.core_scope_comment("The scope.\n", SCOPES[comment_kind], PATCHES[comment_kind], BASE, comment_kind)
+    return work_reads_scope(tmp_path, body, ticket_kind)
+
+
+def work_reads_scope(tmp_path, body, ticket_kind):
+    """Runs the build run's "Read the scope comment" on ticket 12, labelled `ticket_kind`, whose newest scope
+    comment from the App is `body`. Returns the step's outputs and exit code."""
+    tmp_path.mkdir(exist_ok=True)
     comment = {"user": {"login": BOT, "type": "Bot"}, "author_association": "NONE", "created_at": "2026-11-30T10:00:00Z", "body": body}
     (tmp_path / "gh-comments.json").write_text(json.dumps([[comment]]))
     event = tmp_path / "event.json"
@@ -209,15 +223,33 @@ esac
 echo "fake uv: not a call the steps make: $*" >&2
 exit 9
 """
+# What the work job may have built the run from, when it is not REFACTOR_SCOPE's comment: a refactor's scope
+# comment with another slug or another proof test, or no scope_id at all.
+NOT_THIS_SCOPE = {
+    "another slug": REFACTOR_SCOPE.replace("slug: move-order", "slug: move-order-again"),
+    "another proof test": REFACTOR_SCOPE.replace(f"tests: [{PROOF}]", "tests: [orchestration/tests/test_names.py]"),
+    "an empty scope_id": None,
+}
 
 
-def replay_refactor(tmp_path, change, ticket_kind="refactor"):
+def work_scope_id(folder, prose, scope_yaml, base):
+    """The scope_id the work job's "Read the scope comment" gives, run in `folder`, for a refactor's scope comment
+    of `prose` and `scope_yaml` on `base`. "" when `scope_yaml` is None."""
+    if scope_yaml is None:
+        return ""
+    outputs, code = work_reads_scope(folder, factory.core_scope_comment(prose, scope_yaml, "", base, "refactor"), "refactor")
+    assert code == 0, outputs
+    return outputs["scope_id"]
+
+
+def replay_refactor(tmp_path, change, ticket_kind="refactor", built_from=REFACTOR_SCOPE):
     """Replays publish on a build run for a ticket labelled `ticket_kind`, where the model made `change`. A scratch repo, whose
     origin is its own path, holds the base: the source file and its passing proof test. The model's changes
     are cut into changes.patch with the work job's own commands, rename detection on, and the checkout goes
     back to the base. Then "Apply the model's changes" and "Check the shipped proof against the scope" run
-    there, with gh serving a refactor's scope comment. Returns the proof check's outputs, or `refused:` and
-    what the apply step's `forbidden` output says when that step exits 1."""
+    there, with gh serving a refactor's scope comment and the scope_id the work job gave for the comment of
+    `built_from`. Returns the proof check's outputs, or `refused:` and what the apply step's `forbidden`
+    output says when that step exits 1."""
     repo = tmp_path / "repo"
     git = lambda *args: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=repo, check=True, capture_output=True, text=True, timeout=STEP_TIMEOUT_S).stdout
     (repo / SOURCE).parent.mkdir(parents=True)
@@ -239,7 +271,8 @@ def replay_refactor(tmp_path, change, ticket_kind="refactor"):
     (runner / "out/changes.patch").write_text(git("diff", "--cached", "--binary"))
     git("reset", "--quiet", "--hard", base)
 
-    body = factory.core_scope_comment("The move keeps every name.\n", REFACTOR_SCOPE, "", base, "refactor")
+    prose = "The move keeps every name.\n"
+    body = factory.core_scope_comment(prose, REFACTOR_SCOPE, "", base, "refactor")
     comment = {"user": {"login": BOT, "type": "Bot"}, "author_association": "NONE", "created_at": "2026-11-30T10:00:00Z", "body": body}
     (repo / "gh-comments.json").write_text(json.dumps([[comment]]))
     uv = repo / "bin/uv"
@@ -250,6 +283,7 @@ def replay_refactor(tmp_path, change, ticket_kind="refactor"):
         "RUNNER_TEMP": str(runner), "GITHUB_SHA": base, "GITHUB_WORKSPACE": str(repo), "GH_REPO": "owner/repo", "ISSUE": "12",
         "PYTHON_VERSION": PUBLISH_PYTHON, "BRANCH": "factory/12-move-order", "BASE_SHA": base, "GLUE": str(REPO / ".github/factory"),
         "GH_TOKEN": "token", "BOT": BOT, "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-replay", "TICKET_KIND": ticket_kind,
+        "SCOPE_ID": work_scope_id(tmp_path / "work", prose, built_from, base),
     }
     code, outputs, printed = run_step("factory-core-build.yml", "publish", "Apply the model's changes", env, repo)
     if code:
@@ -335,11 +369,12 @@ BUILDS = {
 }
 
 
-def verify_refactor(tmp_path, build, ticket_kind="refactor"):
+def verify_refactor(tmp_path, build, ticket_kind="refactor", built_from=REFACTOR_SCOPE):
     """Replays verify's "Run the proof" on a build run for a ticket labelled `ticket_kind`, whose model rewrote the source file as
     BUILDS[`build`]. A scratch repo, whose origin is its own path, holds the base: the source file and the proof
-    test that runs it. The model's changes are cut into changes.patch as the work job cuts them, and the ticket's
-    comments hold a refactor's scope comment. Returns the step's outputs."""
+    test that runs it. The model's changes are cut into changes.patch as the work job cuts them, the ticket's
+    comments hold a refactor's scope comment, and the step gets the scope_id the work job gave for the comment
+    of `built_from`. Returns the step's outputs."""
     repo, runner = tmp_path / "repo", tmp_path / "runner"
     git, base = scratch_repo(repo, {SOURCE: BY_CODE_POINT, PROOF: RUNS_SOURCE})
     git("remote", "add", "origin", str(repo))
@@ -349,7 +384,8 @@ def verify_refactor(tmp_path, build, ticket_kind="refactor"):
     (runner / "out/changes.patch").write_text(git("diff", "--cached", "--binary"))
     git("reset", "--quiet", "--hard", base)
 
-    body = factory.core_scope_comment("The split keeps the order.\n", REFACTOR_SCOPE, "", base, "refactor")
+    prose = "The split keeps the order.\n"
+    body = factory.core_scope_comment(prose, REFACTOR_SCOPE, "", base, "refactor")
     comment = {"user": {"login": BOT, "type": "Bot"}, "author_association": "NONE", "created_at": "2026-11-30T10:00:00Z", "body": body}
     (runner / "comments.json").write_text(json.dumps([[comment]]))
     uv = repo / "bin/uv"
@@ -359,6 +395,7 @@ def verify_refactor(tmp_path, build, ticket_kind="refactor"):
     env = {
         "RUNNER_TEMP": str(runner), "GITHUB_SHA": base, "GITHUB_WORKSPACE": str(repo), "PYTHON_VERSION": PUBLISH_PYTHON,
         "BOT": BOT, "GLUE": str(REPO / ".github/factory"), "BASE_SHA": base, "TICKET_KIND": ticket_kind,
+        "SCOPE_ID": work_scope_id(tmp_path / "work", prose, built_from, base),
     }
     code, outputs, printed = run_step("factory-core-build.yml", "verify", "Run the proof", env, repo)
     assert code == 0, printed
@@ -385,7 +422,8 @@ def test_a_ticket_without_exactly_one_kind_label_is_handed_to_a_human(tmp_path, 
 def test_a_build_run_reads_a_scope_comment_of_its_tickets_kind(tmp_path, kind):
     outputs, code = read_scope_step(tmp_path, comment_kind=kind, ticket_kind=kind)
     slug = yaml.safe_load(SCOPES[kind])["slug"]
-    assert (outputs, code) == ({"scoped": "true", "slug": slug, "branch": f"factory/12-{slug}"}, 0)
+    scope_id = f"{blob_id(SCOPES[kind])}-{blob_id(PATCHES[kind])}"
+    assert (outputs, code) == ({"scoped": "true", "slug": slug, "branch": f"factory/12-{slug}", "scope_id": scope_id}, 0)
     assert (tmp_path / ".factory/proof.patch").read_text() == PATCHES[kind]
 
 
@@ -443,6 +481,13 @@ def test_publish_checks_no_proof_against_a_scope_comment_of_another_kind(tmp_pat
     assert replay_refactor(tmp_path, "move the source file", ticket_kind="bug") == {"status": "failed", "kind": "not_run", "detail": detail}
 
 
+@pytest.mark.parametrize("built_from", NOT_THIS_SCOPE.values(), ids=list(NOT_THIS_SCOPE))
+def test_publish_checks_no_proof_against_another_scope_comment_than_the_run_was_built_from(tmp_path, built_from):
+    # A refactor's scope carries no patch to compare, so the id alone holds the check to the scope the run was built from.
+    detail = "the proof check could not run: the newest scope comment is not the one this run was built from"
+    assert replay_refactor(tmp_path, "move the source file", built_from=built_from) == {"status": "failed", "kind": "not_run", "detail": detail}
+
+
 @pytest.mark.parametrize(
     ("kind", "saved", "outputs", "status"),
     [
@@ -469,6 +514,12 @@ def test_verify_runs_a_refactors_proof_tests_on_the_base_as_it_is_and_on_the_bra
 def test_verify_runs_no_proof_from_a_scope_comment_of_another_kind(tmp_path):
     detail = "the newest scope comment is for another kind of ticket than this ticket's label"
     assert verify_refactor(tmp_path, "split the function", ticket_kind="bug") == {"status": "failed", "kind": "not_run", "detail": detail}
+
+
+@pytest.mark.parametrize("built_from", NOT_THIS_SCOPE.values(), ids=list(NOT_THIS_SCOPE))
+def test_verify_runs_no_proof_from_another_scope_comment_than_the_run_was_built_from(tmp_path, built_from):
+    detail = "the newest scope comment is not the one this run was built from"
+    assert verify_refactor(tmp_path, "split the function", built_from=built_from) == {"status": "failed", "kind": "not_run", "detail": detail}
 
 
 @pytest.mark.parametrize(("ticket_kind", "subject"), [("bug", "factory: fix #12 move-order"), ("refactor", "factory: refactor #12 move-order")])
