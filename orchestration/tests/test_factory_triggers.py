@@ -118,3 +118,9 @@ def test_a_patch_that_holds_the_secret_stays_out_of_the_artifact_and_stops_the_p
     assert mask["env"]["WORK_LEAKED"] == "${{ needs.work.outputs.leaked }}"
     assert 'if [ "$WORK_LEAKED" = true ]; then' in mask["run"]
     assert "guards=" in (REPO / ".github/factory/factory.py").read_text()
+
+
+def test_a_bug_or_refactor_patch_may_move_a_file():
+    steps = jobs(REPO / ".github/workflows/factory-core-build.yml")["publish"]["steps"]
+    apply = next(step for step in steps if step.get("name") == "Apply the model's changes")["run"]
+    assert 'git diff --cached --summary --no-renames > "$RUNNER_TEMP/staged-summary"' in apply

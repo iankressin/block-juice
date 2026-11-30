@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -499,6 +500,27 @@ def test_staged_check_refuses_what_git_says_the_patch_did(tmp_path, capsys, path
         assert code == 0 and "the factory may change" in out
     else:
         assert code == 1 and problem in err
+
+
+def staged(repo, *flags):
+    return subprocess.run(["git", "diff", "--cached", *flags], cwd=repo, capture_output=True, text=True, check=True).stdout
+
+
+@pytest.mark.parametrize(("executable", "problems"), [(False, []), (True, ["an executable file"])])
+def test_git_shows_a_move_as_a_delete_and_a_create_with_their_modes(tmp_path, executable, problems):
+    git = lambda *args: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=tmp_path, check=True, capture_output=True)
+    git("init", "--quiet", ".")
+    (tmp_path / "old.ts").write_text("export const a = 1;\nexport const b = 2;\n")
+    git("add", "-A")
+    git("commit", "--quiet", "-m", "base")
+    git("mv", "old.ts", "new.ts")
+    if executable:
+        (tmp_path / "new.ts").chmod(0o755)
+        git("add", "-A")
+    assert "rename" in staged(tmp_path, "--summary"), "git no longer reports this move as a rename, so the test proves nothing"
+    paths = [path for path in staged(tmp_path, "-z", "--name-only", "--no-renames").split("\0") if path]
+    numstat = [record for record in staged(tmp_path, "-z", "--numstat", "--no-renames").split("\0") if record]
+    assert factory.staged_problems(paths, staged(tmp_path, "--summary", "--no-renames"), numstat) == problems
 
 
 def test_scrub_and_leaks_treat_a_url_secret_by_its_host_too(tmp_path, monkeypatch, capsys):

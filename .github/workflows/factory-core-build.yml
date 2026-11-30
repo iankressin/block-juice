@@ -565,7 +565,8 @@ jobs:
       # the check cannot read counts against it; then git applies the patch to the index and git's own
       # listing of what it staged is checked again. Every changed file is searched for the secret and its
       # common encodings, with the lists NUL-separated so a quoted path cannot hide a file. Any finding
-      # ends the run before anything is pushed.
+      # ends the run before anything is pushed. With rename detection off a move reads as a delete and a
+      # create, each with its mode, so a moved file gets the same checks as a new one.
       - name: Apply the model's changes
         id: apply
         if: needs.work.result == 'success'
@@ -586,7 +587,7 @@ jobs:
           git -c core.hooksPath=/dev/null apply --index "$patch"
           # git is the authority on what the patch did; the header check above is only an extra layer.
           git diff --cached -z --name-only --no-renames > "$RUNNER_TEMP/staged-paths"
-          git diff --cached --summary > "$RUNNER_TEMP/staged-summary"
+          git diff --cached --summary --no-renames > "$RUNNER_TEMP/staged-summary"
           git diff --cached -z --numstat --no-renames > "$RUNNER_TEMP/staged-numstat"
           if ! problems=$(python3 -I "$GLUE/factory.py" staged-check "$RUNNER_TEMP/staged-paths" "$RUNNER_TEMP/staged-summary" "$RUNNER_TEMP/staged-numstat" 2>&1 >/dev/null); then
             echo "forbidden=$problems" >> "$GITHUB_OUTPUT"

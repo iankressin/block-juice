@@ -437,7 +437,8 @@ def staged_problems(paths: list[str], summary: str, numstat: list[str]) -> list[
     """Why the index must not be committed, with git as the authority on what the patch did: a path the
     factory never changes, a mode change, a symlink, an executable file, a rename or copy, or a binary file.
     `paths` is `git diff --cached -z --name-only --no-renames`, `summary` is `git diff --cached --summary`,
-    and `numstat` is `git diff --cached -z --numstat --no-renames`, where a binary file shows as `-\t-`."""
+    which the core build run takes with `--no-renames` so that a move reads as a delete and a create, and
+    `numstat` is `git diff --cached -z --numstat --no-renames`, where a binary file shows as `-\t-`."""
     problems = []
     for path in paths:
         if FORBIDDEN_PATH.search(path):
