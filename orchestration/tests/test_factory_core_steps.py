@@ -211,8 +211,8 @@ exit 9
 """
 
 
-def replay_refactor(tmp_path, change):
-    """Replays publish on a refactor ticket's build run, where the model made `change`. A scratch repo, whose
+def replay_refactor(tmp_path, change, ticket_kind="refactor"):
+    """Replays publish on a build run for a ticket labelled `ticket_kind`, where the model made `change`. A scratch repo, whose
     origin is its own path, holds the base: the source file and its passing proof test. The model's changes
     are cut into changes.patch with the work job's own commands, rename detection on, and the checkout goes
     back to the base. Then "Apply the model's changes" and "Check the shipped proof against the scope" run
@@ -249,7 +249,7 @@ def replay_refactor(tmp_path, change):
     env = {
         "RUNNER_TEMP": str(runner), "GITHUB_SHA": base, "GITHUB_WORKSPACE": str(repo), "GH_REPO": "owner/repo", "ISSUE": "12",
         "PYTHON_VERSION": PUBLISH_PYTHON, "BRANCH": "factory/12-move-order", "BASE_SHA": base, "GLUE": str(REPO / ".github/factory"),
-        "GH_TOKEN": "token", "BOT": BOT, "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-replay",
+        "GH_TOKEN": "token", "BOT": BOT, "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-replay", "TICKET_KIND": ticket_kind,
     }
     code, outputs, printed = run_step("factory-core-build.yml", "publish", "Apply the model's changes", env, repo)
     if code:
@@ -335,8 +335,8 @@ BUILDS = {
 }
 
 
-def verify_refactor(tmp_path, build):
-    """Replays verify's "Run the proof" on a refactor ticket's build run, whose model rewrote the source file as
+def verify_refactor(tmp_path, build, ticket_kind="refactor"):
+    """Replays verify's "Run the proof" on a build run for a ticket labelled `ticket_kind`, whose model rewrote the source file as
     BUILDS[`build`]. A scratch repo, whose origin is its own path, holds the base: the source file and the proof
     test that runs it. The model's changes are cut into changes.patch as the work job cuts them, and the ticket's
     comments hold a refactor's scope comment. Returns the step's outputs."""
@@ -358,7 +358,7 @@ def verify_refactor(tmp_path, build):
     uv.chmod(0o755)
     env = {
         "RUNNER_TEMP": str(runner), "GITHUB_SHA": base, "GITHUB_WORKSPACE": str(repo), "PYTHON_VERSION": PUBLISH_PYTHON,
-        "BOT": BOT, "GLUE": str(REPO / ".github/factory"), "BASE_SHA": base,
+        "BOT": BOT, "GLUE": str(REPO / ".github/factory"), "BASE_SHA": base, "TICKET_KIND": ticket_kind,
     }
     code, outputs, printed = run_step("factory-core-build.yml", "verify", "Run the proof", env, repo)
     assert code == 0, printed
@@ -437,6 +437,12 @@ def test_publish_checks_a_refactor_that_moves_a_file(tmp_path, change, outputs):
     assert replay_refactor(tmp_path, change) == outputs
 
 
+def test_publish_checks_no_proof_against_a_scope_comment_of_another_kind(tmp_path):
+    # A refactor's scope comment on a ticket labelled bug: the bug's proof would go unchecked.
+    detail = "the proof check could not run: the newest scope comment is for another kind of ticket than this ticket's label"
+    assert replay_refactor(tmp_path, "move the source file", ticket_kind="bug") == {"status": "failed", "kind": "not_run", "detail": detail}
+
+
 @pytest.mark.parametrize(
     ("kind", "saved", "outputs", "status"),
     [
@@ -460,6 +466,11 @@ def test_verify_runs_a_refactors_proof_tests_on_the_base_as_it_is_and_on_the_bra
     assert verify_refactor(tmp_path, build) == outputs
 
 
+def test_verify_runs_no_proof_from_a_scope_comment_of_another_kind(tmp_path):
+    detail = "the newest scope comment is for another kind of ticket than this ticket's label"
+    assert verify_refactor(tmp_path, "split the function", ticket_kind="bug") == {"status": "failed", "kind": "not_run", "detail": detail}
+
+
 @pytest.mark.parametrize(("ticket_kind", "subject"), [("bug", "factory: fix #12 move-order"), ("refactor", "factory: refactor #12 move-order")])
 def test_publish_names_the_tickets_kind_in_the_commit_subject(tmp_path, ticket_kind, subject):
     repo, origin = tmp_path / "repo", tmp_path / "origin.git"
@@ -473,7 +484,7 @@ def test_publish_names_the_tickets_kind_in_the_commit_subject(tmp_path, ticket_k
     (repo / "gh-comments.json").write_text("4242\n")
     (tmp_path / "runner").mkdir()
     env = {
-        "RUNNER_TEMP": str(tmp_path / "runner"), "GH_TOKEN": "token", "BOT": BOT, "KIND": ticket_kind, "ISSUE": "12",
+        "RUNNER_TEMP": str(tmp_path / "runner"), "GH_TOKEN": "token", "BOT": BOT, "TICKET_KIND": ticket_kind, "ISSUE": "12",
         "SLUG": "move-order", "BRANCH": "factory/12-move-order",
     }
     code, _, printed = run_step("factory-core-build.yml", "publish", "Commit and push", env, repo)

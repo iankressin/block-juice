@@ -465,13 +465,16 @@ jobs:
 
       # The glue runs from a folder of its own, since uv looks for a .venv, a .python-version or a config in
       # its folder and above, and the checkout holds the base's and then the model's files. An install runs
-      # package scripts of the code under test, so it gets no file that steers this job either.
+      # package scripts of the code under test, so it gets no file that steers this job either. The ticket's
+      # label, as claim read it, says which proof the change needs, so a scope comment of another kind proves
+      # nothing here.
       - name: Run the proof
         id: proof
         env:
           BOT: ${{ needs.claim.outputs.bot }}
           GLUE: ${{ steps.glue.outputs.dir }}
           BASE_SHA: ${{ needs.work.outputs.base_sha }}
+          TICKET_KIND: ${{ needs.claim.outputs.kind }}
         run: |
           scope="$RUNNER_TEMP/scope"
           patch="$RUNNER_TEMP/out/changes.patch"
@@ -480,7 +483,10 @@ jobs:
           install() { env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STATE -u GITHUB_STEP_SUMMARY uv run --project orchestration bj install; }
           stop() { printf 'status=failed\nkind=%s\ndetail=%s\n' "$1" "$2" | tee -a "$GITHUB_OUTPUT"; exit 0; }
 
-          glue core-extract "$RUNNER_TEMP/comments.json" "$BOT" "$scope" > /dev/null || stop not_run "the ticket has no valid scope comment"
+          glue core-extract "$RUNNER_TEMP/comments.json" "$BOT" "$scope" > "$RUNNER_TEMP/scope.out" || stop not_run "the ticket has no valid scope comment"
+          if [ "$(sed -n 's/^kind=//p' "$RUNNER_TEMP/scope.out")" != "$TICKET_KIND" ]; then
+            stop not_run "the newest scope comment is for another kind of ticket than this ticket's label"
+          fi
           git fetch --quiet origin "$BASE_SHA"
           base=$(git merge-base "$GITHUB_SHA" "$BASE_SHA") || stop not_run "the branch shares no commit with the default branch"
 
@@ -631,8 +637,9 @@ jobs:
       # the branch with the branch's base plus the scoped patch, and lists what the branch changed since that
       # base: a proof file that differs, or an existing test the scope does not list, is a mismatch whatever
       # verify said. A refactor's scope carries no patch, so its base stays as checked out. A check that cannot
-      # run leaves the fix unproven. uv brings the PyYAML that orchestration/uv.lock pins, and runs from a folder
-      # of its own, since the checkout holds the model's files now.
+      # run, or a scope comment of another kind than the ticket's label, leaves the fix unproven. uv brings the
+      # PyYAML that orchestration/uv.lock pins, and runs from a folder of its own, since the checkout holds the
+      # model's files now.
       - name: Check the shipped proof against the scope
         id: proofcheck
         if: needs.work.result == 'success'
@@ -641,6 +648,7 @@ jobs:
           BOT: ${{ needs.claim.outputs.bot }}
           GLUE: ${{ steps.glue.outputs.dir }}
           BASE_SHA: ${{ needs.work.outputs.base_sha }}
+          TICKET_KIND: ${{ needs.claim.outputs.kind }}
         run: |
           err="$RUNNER_TEMP/proof.err"
           mkdir -p "$RUNNER_TEMP/neutral"
@@ -648,7 +656,10 @@ jobs:
           stop() { printf 'status=failed\nkind=not_run\ndetail=the proof check could not run: %s\n' "$1" | tee -a "$GITHUB_OUTPUT"; exit 0; }
 
           gh api --paginate --slurp "repos/$GH_REPO/issues/$ISSUE/comments" > "$RUNNER_TEMP/comments.json"
-          glue core-extract "$RUNNER_TEMP/comments.json" "$BOT" "$RUNNER_TEMP/scope" > /dev/null 2> "$err" || stop "$(grep -v '^ *$' "$err" | tail -n 1 | cut -c 1-400)"
+          glue core-extract "$RUNNER_TEMP/comments.json" "$BOT" "$RUNNER_TEMP/scope" > "$RUNNER_TEMP/scope.out" 2> "$err" || stop "$(grep -v '^ *$' "$err" | tail -n 1 | cut -c 1-400)"
+          if [ "$(sed -n 's/^kind=//p' "$RUNNER_TEMP/scope.out")" != "$TICKET_KIND" ]; then
+            stop "the newest scope comment is for another kind of ticket than this ticket's label"
+          fi
           base=$(git merge-base "$GITHUB_SHA" "$BASE_SHA") || stop "the branch shares no commit with the default branch"
           git worktree add --quiet --detach "$RUNNER_TEMP/scoped" "$base"
           if [ -s "$RUNNER_TEMP/scope/proof.patch" ]; then
@@ -666,10 +677,10 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           BOT: ${{ steps.app.outputs.app-slug }}[bot]
-          KIND: ${{ needs.claim.outputs.kind }}
+          TICKET_KIND: ${{ needs.claim.outputs.kind }}
         run: |
           verb=fix
-          if [ "$KIND" = refactor ]; then verb=refactor; fi
+          if [ "$TICKET_KIND" = refactor ]; then verb=refactor; fi
           if ! git diff --cached --quiet; then
             bot_id=$(gh api "/users/$BOT" --jq .id)
             git -c core.hooksPath=/dev/null -c user.name="$BOT" -c user.email="$bot_id+$BOT@users.noreply.github.com" \
