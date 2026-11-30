@@ -1,7 +1,7 @@
 # Core tickets in the factory
 
 *   **Author:** iankressin
-*   **Status:** Bug tickets built (`docs/adr/0002-core-tickets.md`). Enhancement and refactor proposed.
+*   **Status:** Bug and refactor tickets built (`docs/adr/0002-core-tickets.md`). Enhancement proposed.
 *   **Date:** 2026-11-29
 
 --------------------------------------------------------------------------------
@@ -12,7 +12,7 @@ The factory turns analysis tickets into pipeline PRs (`docs/adr/0001-software-fa
 
 It is the same factory with two new tasks, a scope run and a build run for core tickets. Every service keeps the product ADR 0001 gave it, and the human does the same things: read the ticket and add `scope`, read the scope comment, add `ready-for-agent`, review the draft PR, merge.
 
-Bug tickets are built. `docs/agents/factory.md` is their contract. The rest of this page is the plan for the other two kinds, and the order to build them in.
+Bug and refactor tickets are built. `docs/agents/factory.md` is their contract. The rest of this page is the plan for the enhancement, and the order to build the rest in.
 
 ## The problem
 
@@ -22,10 +22,10 @@ A build run must not grade its own work. An analysis ticket solves this with a r
 
 The scope run sets what the build run must match. That is the **proof**. It rests on two checks, and a machine runs both:
 
-1.  **New tests fail on the base.** Take the commit where the branch left the default branch, add only the tests in question, and run them. Each must fail. A test that passes before the change proves nothing about it.
+1.  **New tests fail on the base.** For a bug or an enhancement, take the commit where the branch left the default branch, add only the tests in question, and run them. Each must fail. A test that passes before the change proves nothing about it. A refactor adds no test: its proof tests exist on the base, and each must pass there and on the branch.
 2.  **The base's tests pass on the branch's code.** The build run may change no test file, shared test helper or test settings file the base holds, and may add no test settings file, apart from those the scope comment lists. With none changed, CI's TypeScript and Python tests on the PR are the base's tests on the branch's code. So a build run cannot pass by weakening an old test.
 
-| Check | Bug (built) | Enhancement | Refactor |
+| Check | Bug (built) | Enhancement | Refactor (built) |
 |---|---|---|---|
 | New tests fail on the base | the test the scope run wrote, shipped byte for byte | the tests the build run wrote, one per "done when" line | no new test is needed |
 | No old test changes | apart from tests the scope comment lists | apart from tests the scope comment lists | apart from tests the scope comment lists |
@@ -38,7 +38,7 @@ A proof test is a TypeScript test under `ingestion/` or a pytest file in `orches
 
 | Slot | Product |
 |---|---|
-| Ticket tracker | GitHub Issues, with a Bug form beside the Analysis form. A Feature and a Refactor form come with their kinds |
+| Ticket tracker | GitHub Issues, with a Bug and a Refactor form beside the Analysis form. A Feature form comes with its kind |
 | Ticket source | The forms, filled by a human. The scope run lists near-duplicate tickets |
 | Git host | GitHub, as the factory's GitHub App |
 | Orchestrator | GitHub Actions on `issues: labeled`, one queue per ticket, never cancelled |
@@ -47,9 +47,9 @@ A proof test is a TypeScript test under `ingestion/` or a pytest file in `orches
 
 ## Labels and routing
 
-Each form applies `needs-triage` and one kind label: `bug`, and later `enhancement` or `refactor`. Filing a form starts nothing. Only the repository owner's `scope` and `ready-for-agent` start a run.
+Each form applies `needs-triage` and one kind label: `bug` or `refactor`, and later `enhancement`. Filing a form starts nothing. Only the repository owner's `scope` and `ready-for-agent` start a run.
 
-A ticket with a kind label goes to the core tasks. A ticket without one is an analysis ticket. So one label starts exactly one run. Each workflow's `claim` job reads the kind from the label event, and `orchestration/tests/test_factory_triggers.py` holds the workflows to that rule. Until a kind is built, its label routes nowhere new: today only `bug` does.
+A ticket with a kind label goes to the core tasks. A ticket without one is an analysis ticket. So one label starts exactly one run. Each workflow's `claim` job reads the kind from the label event, and `orchestration/tests/test_factory_triggers.py` holds the workflows to that rule. Until a kind is built, its label routes nowhere new: today `bug` and `refactor` do.
 
 `ready-for-agent` and `ready-for-human` keep their meaning. Two labels go on the PR when the proof does not pass:
 
@@ -80,14 +80,14 @@ Each is the same two tasks. The kind changes what the scope comment holds and wh
 5.  The build run stops at once when the scope comment still lists an open question. Otherwise it writes each named test, sees it fail, writes the code, updates the README contracts and runs the layer checks.
 6.  The verdict passes when every named test is in the patch, each new test fails on the base and passes on the branch, and no existing test changed outside the scope's list. A failure to compile on the base counts as a failure.
 
-### Refactor (proposed)
+### Refactor (built)
 
 1.  A human files the Refactor form: what to change, why, and what must stay the same.
-2.  The scope run lists the files and the moves. It names the tests that guard this code today. When no test guards it, the comment says so and proposes a ticket that adds the tests first.
-3.  It lists the tests that must change because a path or a name moves, each with its reason, and says whether any README contract line changes.
-4.  The human checks the list of tests allowed to change, then adds `ready-for-agent`.
-5.  The build run changes structure only. It adds no behaviour, and it edits a listed test only where the path or name moved.
-6.  The verdict passes when no existing test changed outside the scope's list and the repo's checks pass on the branch. A listed test that changed is named in the PR body, for the human to read.
+2.  The scope run lists the files and the moves. It names the proof tests: one to four tests that exist on the base and hold this code today. The workflow runs them on the base, and each must pass. When no test holds the code, the comment says so and proposes a ticket that adds the tests first.
+3.  It lists the tests that must change because a path or a name moves, each with its reason, and the `README.md` files whose contract lines change.
+4.  The human checks that each proof test does exercise the code, and the reason for each test allowed to change, then adds `ready-for-agent`.
+5.  The build run changes structure only. It adds no behaviour, and it edits a listed test only where the path or name moved. It may move a file, but not a proof test file.
+6.  The verdict passes when each proof test passes on the base and on the branch, and no existing test changed outside the scope's list. A proof test that does not pass on the base leaves the change unproven. A listed test that changed is named in the PR body, for the human to read.
 
 ## The two tasks
 
@@ -112,7 +112,7 @@ The scope run keeps the three jobs of the analysis workflows: `claim`, `work` an
 ## Order
 
 1.  Bug tickets, both labels set by hand, proven first on a ticket whose fix is small and known. Built: go live with the dry run in `.github/factory/README.md`.
-2.  The other two kinds, on the same two tasks.
+2.  The other two kinds, on the same two tasks. Refactor tickets are built; the enhancement is next.
 3.  A review run: when a build run opens or updates a PR, a separate run reads the diff cold against the ticket, the scope comment and the repo's rules, and posts one review. It triggers nothing. One review per head commit, kept so by a marker in the comment.
 
 Later, in order of likely need: a decompose task for a spec too big for one build run, a daily ratchet over the planted bugs no test catches, and a retro task that proposes changes to the prompts.
@@ -120,8 +120,8 @@ Later, in order of likely need: a decompose task for a spec too big for one buil
 ## Limits
 
 *   CI holds no chain data. A core change to a mart or a macro can move a merged answer while every check passes. The human reruns `bj answer <slug> --eval` for each answer `bj questions --affected` lists.
-*   The proof shows that tests changed from failing to passing. It does not show that the tests are the right ones. The human's reading of the scope comment and of the PR is the guard for that.
-*   A bug that only a dbt model shows cannot be scoped yet: no proof test can sit in the dbt project.
+*   A bug's or an enhancement's proof shows that tests changed from failing to passing, and a refactor's that tests which passed before the change still pass. Neither shows that the tests are the right ones. The human's reading of the scope comment and of the PR is the guard for that.
+*   A bug or a refactor that only a dbt model or macro shows cannot be scoped yet: no proof test can sit in the dbt project.
 *   `verify` keeps the model's turn away from the proof. It does not stop a patch written to cheat: the code of the base and of the patch runs there as the runner's own user and could forge what the job reports. The job holds nothing to steal, and a human's review of the diff is the guard for its result.
 *   The guard list covers the usual ways to change what a check checks, not every way.
 

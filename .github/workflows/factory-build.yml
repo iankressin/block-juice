@@ -25,9 +25,9 @@ env:
 jobs:
   # The run's first write. A run that finds the label gone does nothing else. Only the repository owner's label
   # starts a run: anyone can file an issue, and the labels an issue form applies count as the filer's. A ticket
-  # labelled `bug` is a core ticket, which factory-core-build.yml takes.
+  # labelled `bug` or `refactor` is a core ticket, which factory-core-build.yml takes.
   claim:
-    if: github.event.label.name == 'ready-for-agent' && github.event.sender.login == github.repository_owner && !contains(github.event.issue.labels.*.name, 'bug')
+    if: github.event.label.name == 'ready-for-agent' && github.event.sender.login == github.repository_owner && !(contains(github.event.issue.labels.*.name, 'bug') || contains(github.event.issue.labels.*.name, 'refactor'))
     # On each job, not the workflow, so a run for any other label never joins the queue and bumps a waiting job.
     concurrency:
       group: factory-${{ github.event.issue.number }}

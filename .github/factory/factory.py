@@ -186,14 +186,15 @@ def latest_scope_comment(comments: list[dict], bot: str) -> dict | None:
     return None
 
 
-def scope_blocks(body: str, second: str = "csv") -> tuple[str, str]:
+def scope_blocks(body: str, second: str | None = "csv") -> tuple[str, str]:
     """The yaml block of a scope comment and its second block: csv for an analysis ticket's reference, diff for
-    a core ticket's proof. The last of each wins, so a block the prose quotes does not."""
+    a bug's proof, and none for a refactor's, whose second reads as "". The last of each wins, so a block the
+    prose quotes does not."""
     blocks = dict(FENCE.findall(normalized(body)))
-    missing = [lang for lang in ("yaml", second) if lang not in blocks]
+    missing = [lang for lang in ("yaml", second) if lang and lang not in blocks]
     if missing:
         raise Invalid(f"the scope comment has no {' or '.join(missing)} block")
-    return blocks["yaml"] + "\n", blocks[second] + "\n"
+    return blocks["yaml"] + "\n", blocks[second] + "\n" if second else ""
 
 
 def load_yaml(text: str, label: str) -> Any:
@@ -436,7 +437,8 @@ def staged_problems(paths: list[str], summary: str, numstat: list[str]) -> list[
     """Why the index must not be committed, with git as the authority on what the patch did: a path the
     factory never changes, a mode change, a symlink, an executable file, a rename or copy, or a binary file.
     `paths` is `git diff --cached -z --name-only --no-renames`, `summary` is `git diff --cached --summary`,
-    and `numstat` is `git diff --cached -z --numstat --no-renames`, where a binary file shows as `-\t-`."""
+    which the core build run takes with `--no-renames` so that a move reads as a delete and a create, and
+    `numstat` is `git diff --cached -z --numstat --no-renames`, where a binary file shows as `-\t-`."""
     problems = []
     for path in paths:
         if FORBIDDEN_PATH.search(path):
@@ -459,9 +461,9 @@ def staged_problems(paths: list[str], summary: str, numstat: list[str]) -> list[
     return sorted(set(problems))
 
 
-# Core tickets. A core ticket's scope comment carries its proof, a failing test as a patch, where an analysis
-# ticket's carries a reference. Bug is the one kind so far.
-KINDS = ("bug",)
+# Core tickets. A bug's scope comment carries its proof, a failing test as a patch, where an analysis ticket's
+# carries a reference. A refactor's proof is tests that exist and pass, so its comment carries no patch.
+KINDS = ("bug", "refactor")
 PLAIN_PATH = re.compile(r"^[A-Za-z0-9_./-]+$")
 # Where a proof's test files may live: where each package's `test` script and pytest look, so CI runs them
 # too. ingestion/lib globs src/**/*.test.ts, a source package src/*.test.ts, and pytest orchestration/tests.
@@ -517,12 +519,11 @@ def list_of(check: Callable[[Any], bool]) -> Callable[[Any], bool]:
     return lambda value: isinstance(value, list) and all(map(check, value))
 
 
-# Every key a core ticket's scope.yaml needs, read by shape_errors as SCHEMA is.
-CORE_SCHEMA: dict[str, Any] = {
+# The keys every core ticket's scope.yaml needs, read by shape_errors as SCHEMA is, and the keys its kind adds.
+CORE_KEYS: dict[str, Any] = {
     "slug": SCHEMA["slug"],
     "kind": (one_of(*KINDS), " or ".join(KINDS)),
     "summary": TEXT,
-    "cause": TEXT,
     "proof": {
         "tests": (
             lambda v: bool(v) and list_of(is_proof_test)(v) and len(v) <= PROOF_TESTS_MAX,
@@ -534,6 +535,13 @@ CORE_SCHEMA: dict[str, Any] = {
     "tests_may_change": (list_of(is_repo_path), "a list of repo paths, maybe empty"),
     "open_questions": (list_of(is_text), "a list of questions, maybe empty"),
     "duplicates": SCHEMA["duplicates"],
+}
+KIND_KEYS: dict[str, dict[str, Any]] = {
+    "bug": {"cause": TEXT},
+    "refactor": {
+        "stays": TEXT,
+        "contract_changes": (list_of(lambda v: is_repo_path(v) and v.split("/")[-1] == "README.md"), "a list of README.md paths, maybe empty"),
+    },
 }
 
 
@@ -585,7 +593,18 @@ def proof_patch_errors(patch: str, tests: list[str]) -> list[str]:
 
 def core_scope_errors(scope: Any, proof_patch: str) -> list[str]:
     """What is wrong with a core ticket's scope and its proof, one line each; empty when they keep the contract."""
-    errors = shape_errors(scope, CORE_SCHEMA)
+    # The kind says which other keys the scope needs, so it is checked alone first.
+    errors = shape_errors(scope, {"kind": CORE_KEYS["kind"]})
+    if errors:
+        return errors
+    kind = scope["kind"]
+    # A kind's own keys go after summary, where a bug's cause always sat, so a bug's errors keep their order.
+    keys = {}
+    for key, rule in CORE_KEYS.items():
+        keys[key] = rule
+        if key == "summary":
+            keys.update(KIND_KEYS[kind])
+    errors = shape_errors(scope, keys)
     if errors:
         return errors
     tests, may_change = scope["proof"]["tests"], scope["tests_may_change"]
@@ -594,18 +613,27 @@ def core_scope_errors(scope: Any, proof_patch: str) -> list[str]:
     not_tests = [path for path in may_change if not (TEST_PATH.match(path) or TEST_CONFIG.search(path) or NEW_SETTINGS.search(path))]
     if not_tests:
         errors.append(f"tests_may_change names files that are neither tests nor test settings: {', '.join(not_tests)}")
+    if kind == "refactor":
+        # A refactor's proof tests exist on the base, so no patch adds them. Each is an old test like any other,
+        # which the scope may list when a path or a name it calls moves.
+        return [*errors, "a refactor's scope carries no proof.patch"] if proof_patch else errors
     frozen = sorted(set(tests) & set(may_change))
     if frozen:
         errors.append(f"tests_may_change names a proof test, which a build run never edits: {', '.join(frozen)}")
     return [*errors, *proof_patch_errors(proof_patch, tests)]
 
 
-def core_scope_comment(prose: str, scope_yaml: str, proof_patch: str, base: str) -> str:
-    """A core ticket's scope comment. Only newlines are trimmed from the patch: a blank context line is one
-    space, and git reads a patch that lost it as corrupt."""
-    checked = f"The scope run's `work` job ran the test on `{base}` and reports that it fails there. The build run proves it again."
+def core_scope_comment(prose: str, scope_yaml: str, proof_patch: str, base: str, kind: str) -> str:
+    """A core ticket's scope comment, with a bug's proof as a diff block and a refactor's as no block at all.
+    Only newlines are trimmed from the patch: a blank context line is one space, and git reads a patch that
+    lost it as corrupt."""
     newline = "\n"
-    return f"{MARKER}\n{prose.strip()}\n\n{checked}\n\n```yaml\n{scope_yaml.strip()}\n```\n\n```diff\n{proof_patch.strip(newline)}\n```\n"
+    if kind == "refactor":
+        checked, proof = f"The scope run's `work` job ran the proof tests on `{base}` and reports that they pass there.", ""
+    else:
+        checked = f"The scope run's `work` job ran the test on `{base}` and reports that it fails there."
+        proof = f"\n```diff\n{proof_patch.strip(newline)}\n```\n"
+    return f"{MARKER}\n{prose.strip()}\n\n{checked} The build run proves it again.\n\n```yaml\n{scope_yaml.strip()}\n```\n{proof}"
 
 
 def proof_command(test: str) -> tuple[list[str], str]:
@@ -655,29 +683,37 @@ def proof_run(tree: Path, tests: list[str]) -> dict[str, str]:
     return results
 
 
-def proof_verdict(tests: list[str], red: dict[str, str], green: dict[str, str] | None = None) -> tuple[str, str]:
+# By a core ticket's kind, how each proof test file must end on the base, and what a verdict calls the tests.
+# A bug's test must fail there, since one that passes before the fix proves nothing about it. A refactor's
+# must pass there and on the branch, which shows the code still does what it did.
+PROOFS: dict[str, tuple[str, str]] = {"bug": ("failed", "the scoped test"), "refactor": ("passed", "the proof tests")}
+
+
+def proof_verdict(tests: list[str], red: dict[str, str], green: dict[str, str] | None = None, kind: str = "bug") -> tuple[str, str]:
     """The kind of verdict and its detail, from how a proof's test files ended on the base (`red`) and on the
-    branch (`green`). `passed` only when every file failed on the base and passed on the branch. `not_run`
-    when one did not fail on the base: a test that passes before the fix proves nothing about it. `mismatch`
-    when one fails or is missing on the branch. `not_run` again when one could not run there, by an error, a
-    timeout or no result: that leaves the fix unproven, not wrong. Without `green` this is the scope run's
-    half, the base alone."""
+    branch (`green`), for a ticket of `kind`. `passed` only when every file ended on the base as PROOFS says
+    and passed on the branch. `not_run` when one did not end on the base that way. `mismatch` when one fails
+    or is missing on the branch. `not_run` again when one could not run there, by an error, a timeout or no
+    result: that leaves the change unproven, not wrong. Without `green` this is the scope run's half, the
+    base alone."""
 
     def others(results: dict[str, str], want: str) -> list[str]:
         return [f"{test} {ENDED.get(results.get(test, ''), 'did not run')}" for test in tests if results.get(test) != want]
 
-    not_red = others(red, "failed")
+    on_base, name = PROOFS[kind]
+    not_red = others(red, on_base)
     if not_red:
-        return "not_run", "the scoped test must fail on the base, but " + ", ".join(not_red)
+        return "not_run", f"{name} must {on_base.removesuffix('ed')} on the base, but " + ", ".join(not_red)
+    passing = f"{len(tests)} scoped test file(s) fail on the base" if kind == "bug" else f"{len(tests)} proof test file(s) pass on the base"
     if green is None:
-        return "passed", f"{len(tests)} scoped test file(s) fail on the base"
+        return "passed", passing
     wrong = [f"{test} {ENDED[green[test]]}" for test in tests if green.get(test) in ("failed", "missing")]
     if wrong:
-        return "mismatch", "the scoped test must pass on the branch, but " + ", ".join(wrong)
+        return "mismatch", f"{name} must pass on the branch, but " + ", ".join(wrong)
     unknown = others(green, "passed")
     if unknown:
-        return "not_run", "the scoped test could not run on the branch: " + ", ".join(unknown)
-    return "passed", f"{len(tests)} scoped test file(s) fail on the base and pass on the branch"
+        return "not_run", f"{name} could not run on the branch: " + ", ".join(unknown)
+    return "passed", passing + (" and pass on the branch" if kind == "bug" else " and on the branch")
 
 
 def shipped_proof_differences(tests: list[str], scoped: Path, shipped: Path) -> list[str]:
@@ -700,8 +736,8 @@ def guard_changes(changes: list[tuple[str, str]], tests: list[str], may_change: 
     """Of the files a branch touched since its base: the tests and test settings the scope does not let it
     touch, then the guards it touched with leave. `changes` is `git diff --name-status --no-renames`, as
     (status, path). A new test file weakens no check. New test settings, and any other new file in a test
-    folder, can change what every old test does, so those count when added too. The proof's own files are
-    compared byte for byte elsewhere."""
+    folder, can change what every old test does, so those count when added too. It skips `tests`, a bug's
+    proof files, which are compared byte for byte elsewhere."""
     unlisted, guards = [], []
     for status, path in changes:
         if path in tests:
@@ -781,11 +817,12 @@ def open_fence(text: str) -> bool:
     return opened is not None
 
 
-def reads_back(comment: str, second: str, scope_yaml: str, block: str) -> None:
+def reads_back(comment: str, second: str | None, scope_yaml: str, block: str) -> None:
     """Raises unless a build run would read from `comment` the very blocks that were checked. The prose is
-    the model's, and an open fence in it can swallow the real yaml block and leave one of its own to be read."""
+    the model's, and an open fence in it can swallow the real yaml block and leave one of its own to be read.
+    With no second block, the build run reads `block` as "", so it must be empty."""
     try:
-        same = scope_blocks(comment, second) == (scope_yaml.strip() + "\n", block.strip("\n") + "\n")
+        same = scope_blocks(comment, second) == (scope_yaml.strip() + "\n", block.strip("\n") + "\n" if second else block)
     except Invalid:
         same = False
     if not same:
@@ -851,36 +888,49 @@ def core_check(scope_yaml: str, proof_patch: str) -> dict:
     return scope
 
 
+def read_patch(folder: Path) -> str:
+    """proof.patch in `folder`, or "" when there is none: a refactor's proof adds no test, so nothing writes one."""
+    path = folder / "proof.patch"
+    return read_text(path) if path.is_file() else ""
+
+
 def core_scope(scope_dir: Path) -> dict:
-    return core_check(read_text(scope_dir / "scope.yaml"), read_text(scope_dir / "proof.patch"))
+    return core_check(read_text(scope_dir / "scope.yaml"), read_patch(scope_dir))
 
 
 def core_tests_command(scope_file: Path) -> str:
     """proof.tests, one path a line. The scope run's workflow reads it to cut the patch, so it checks that one
     key and nothing else: the patch the whole check needs does not exist yet."""
     scope = load_yaml(read_text(scope_file), "scope.yaml")
-    errors = shape_errors(scope, {"proof": CORE_SCHEMA["proof"]})
+    errors = shape_errors(scope, {"proof": CORE_KEYS["proof"]})
     if errors:
         raise Invalid("the scope breaks the contract:\n" + "\n".join(f"- {e}" for e in errors))
     return "".join(f"{test}\n" for test in scope["proof"]["tests"])
 
 
-def core_comment_command(folder: Path, base: str) -> str:
+def core_comment_command(folder: Path, base: str, ticket_kind: str) -> str:
     if not re.fullmatch(r"[0-9a-f]{7,40}", base):
         raise Invalid(f"--base must be a commit id, not {base!r}")
-    scope_yaml, proof_patch = read_text(folder / "scope.yaml"), read_text(folder / "proof.patch")
+    scope_yaml, proof_patch = read_text(folder / "scope.yaml"), read_patch(folder)
     prose = read_text(folder / "comment.md")
     if not prose.strip():
         raise Invalid(f"{folder / 'comment.md'} is empty")
-    core_check(scope_yaml, proof_patch)
+    # The model writes scope.yaml, and the ticket's label says what the ticket is. A bug's scope that says
+    # refactor would hold the ticket to tests that pass on the base, which prove nothing about the bug. The kinds
+    # are compared before the scope's own check: no step cuts a patch on a refactor ticket, so a bug's scope
+    # there would fail that check on the empty patch, and the human would hear the wrong reason.
+    scope = load_yaml(scope_yaml, "scope.yaml")
+    if isinstance(scope, dict) and scope.get("kind") in KINDS and scope["kind"] != ticket_kind:
+        raise Invalid(f"the scope is for a {scope['kind']} ticket, but this ticket is labelled {ticket_kind}")
+    kind = core_check(scope_yaml, proof_patch)["kind"]
     # The human reads the test in this comment, so the prose above it must not hide or garble it: GitHub
     # drops everything after an open HTML comment, and an open fence turns what follows into its own text.
     if "<!--" in prose:
         raise Invalid(f"{folder / 'comment.md'} holds an HTML comment, which could hide the test from the reader")
     if open_fence(prose):
         raise Invalid(f"{folder / 'comment.md'} leaves a code fence open")
-    comment = core_scope_comment(prose, scope_yaml, proof_patch, base)
-    reads_back(comment, "diff", scope_yaml, proof_patch)
+    comment = core_scope_comment(prose, scope_yaml, proof_patch, base, kind)
+    reads_back(comment, None if kind == "refactor" else "diff", scope_yaml, proof_patch)
     if len(comment) > COMMENT_MAX_CHARS:
         raise Invalid(f"the scope comment is {len(comment)} characters and one comment holds {COMMENT_MAX_CHARS}: shorten the test or the prose")
     return comment
@@ -890,7 +940,12 @@ def core_extract_command(comments_path: Path, bot: str, folder: Path) -> str:
     comment = latest_scope_comment(read_json(comments_path), bot)
     if comment is None:
         raise Invalid(f"the ticket has no scope comment from {bot}")
-    scope_yaml, proof_patch = scope_blocks(comment["body"], "diff")
+    scope_yaml = scope_blocks(comment["body"], None)[0]
+    parsed = load_yaml(scope_yaml, "scope.yaml")
+    # Only a refactor's comment has no diff block, so a diff in its prose is the model's text, not a proof.
+    # Any other comment, an analysis ticket's too, still fails for want of one.
+    refactor = isinstance(parsed, dict) and parsed.get("kind") == "refactor"
+    proof_patch = "" if refactor else scope_blocks(comment["body"], "diff")[1]
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "scope.yaml").write_text(scope_yaml, encoding="utf-8")
     (folder / "proof.patch").write_text(proof_patch, encoding="utf-8")
@@ -909,8 +964,8 @@ def proof_run_command(scope_dir: Path, tree: Path) -> str:
 
 
 def proof_verdict_command(scope_dir: Path, red_file: Path, green_file: Path | None = None) -> str:
-    tests = core_scope(scope_dir)["proof"]["tests"]
-    kind, detail = proof_verdict(tests, read_results(red_file), read_results(green_file) if green_file else None)
+    scope = core_scope(scope_dir)
+    kind, detail = proof_verdict(scope["proof"]["tests"], read_results(red_file), read_results(green_file) if green_file else None, scope["kind"])
     return f"status={'passed' if kind == 'passed' else 'failed'}\nkind={kind}\ndetail={one_line(detail)}\n"
 
 
@@ -922,8 +977,14 @@ def proof_check_command(scope_dir: Path, scoped: Path, shipped: Path, changes_fi
     if len(fields) % 2:
         raise Invalid(f"{changes_file} is not `git diff -z --name-status --no-renames` output")
     tests = scope["proof"]["tests"]
-    unlisted, guards = guard_changes(list(zip(fields[::2], fields[1::2])), tests, scope["tests_may_change"])
-    found = shipped_proof_differences(tests, scoped, shipped)
+    # A refactor's proof tests are old tests like any other, which only tests_may_change lets the branch touch,
+    # and no patch made a copy to hold them to.
+    refactor = scope["kind"] == "refactor"
+    unlisted, guards = guard_changes(list(zip(fields[::2], fields[1::2])), [] if refactor else tests, scope["tests_may_change"])
+    # No patch made a refactor's proof tests, so no file is compared byte for byte. Each must still ship at the
+    # scope's path, where verify ran it, and publish checks that as data, as it does for a bug's.
+    missing = [f"{test} is missing" for test in tests if (shipped / test).is_symlink() or not (shipped / test).is_file()]
+    found = missing if refactor else shipped_proof_differences(tests, scoped, shipped)
     if unlisted:
         found.append(f"the branch changes tests the scope does not list: {', '.join(unlisted)}")
     output = f"guards={one_line(', '.join(guards) or 'none')}\n"
@@ -961,6 +1022,7 @@ def main(argv: list[str] | None = None) -> int:
     core_comment = commands.add_parser("core-comment", help="check comment.md, scope.yaml and proof.patch in <dir>, then print a core ticket's scope comment")
     core_comment.add_argument("dir", type=Path)
     core_comment.add_argument("--base", required=True, help="the commit the workflow ran the proof on")
+    core_comment.add_argument("--kind", required=True, choices=KINDS, help="the ticket's kind label")
     core_extract = commands.add_parser("core-extract", help="write the latest scope comment's scope.yaml and proof.patch to <dir>, check them, print slug=, kind= and open_questions=")
     core_extract.add_argument("comments", type=Path, help="the ticket's comments, from gh api --paginate --slurp")
     core_extract.add_argument("bot", help="the App's login, <app-slug>[bot]")
@@ -970,15 +1032,15 @@ def main(argv: list[str] | None = None) -> int:
     proof_run_parser.add_argument("tree", type=Path)
     proof_verdict_parser = commands.add_parser("proof-verdict", help="print status=, kind= (passed, mismatch or not_run) and detail= from what proof-run printed on the base and, when given, on the branch")
     proof_verdict_parser.add_argument("scope_dir", type=Path)
-    proof_verdict_parser.add_argument("red", type=Path, help="proof-run's output on the base with the scoped test")
+    proof_verdict_parser.add_argument("red", type=Path, help="proof-run's output on the base, with a bug's scoped test applied")
     proof_verdict_parser.add_argument("green", type=Path, nargs="?", help="proof-run's output on the branch")
     proof_check_parser = commands.add_parser(
         "proof-check",
-        help="print guards=, and status=, kind=mismatch and detail= when a proof test file in <shipped> differs from "
+        help="print guards=, and status=, kind=mismatch and detail= when a bug's proof test file in <shipped> differs from "
         "the one in <scoped>, or when <changes> names an existing test the scope does not list",
     )
     proof_check_parser.add_argument("scope_dir", type=Path)
-    proof_check_parser.add_argument("scoped", type=Path, help="a checkout of the branch's base with proof.patch applied")
+    proof_check_parser.add_argument("scoped", type=Path, help="a checkout of the branch's base, with a bug's proof.patch applied; a refactor's scope has none")
     proof_check_parser.add_argument("shipped", type=Path, help="a checkout of the branch as the run will push it")
     proof_check_parser.add_argument("changes", type=Path, help="git diff -z --name-status --no-renames, from the branch's base")
     model_error_parser = commands.add_parser("model-error", help="print the error a Claude Code run ended with, from its execution log, or nothing")
@@ -1010,7 +1072,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "core-tests":
             output = core_tests_command(args.scope)
         elif args.command == "core-comment":
-            output = core_comment_command(args.dir, args.base)
+            output = core_comment_command(args.dir, args.base, args.kind)
         elif args.command == "core-extract":
             output = core_extract_command(args.comments, args.bot, args.dir)
         elif args.command == "proof-run":

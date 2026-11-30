@@ -1,11 +1,11 @@
 # The factory's build run for a core ticket (docs/agents/factory.md). The owner's `ready-for-agent` label starts
-# it on a ticket labelled `bug`. Four jobs, so the model never shares a machine with a token that can write.
-# `claim` removes the label with the App's token. `work`, with read-only access, reads the newest scope comment,
-# checks out factory/<issue>-<slug>, puts the scoped test on it, has the model fix the bug, runs the repo's
-# checks and saves the model's changes as a patch. `verify`, on a fresh runner with no token that can write,
-# runs the proof: the scoped test on the branch's base and on the branch. `publish`, on another fresh runner,
-# checks the shipped test against the scope, commits the patch, pushes it and opens or updates a draft PR with
-# the App's token.
+# it on a ticket labelled `bug` or `refactor`. Four jobs, so the model never shares a machine with a token that
+# can write. `claim` removes the label with the App's token. `work`, with read-only access, reads the newest scope
+# comment, checks out factory/<issue>-<slug>, puts a bug's scoped test on it, has the model do the ticket's work,
+# runs the repo's checks and saves the model's changes as a patch. `verify`, on a fresh runner with no token that
+# can write, runs the proof: the proof tests on the branch's base and on the branch. `publish`, on another fresh
+# runner, checks the shipped tests against the scope, commits the patch, pushes it and opens or updates a draft
+# PR with the App's token.
 name: Factory core build
 
 on:
@@ -27,9 +27,10 @@ env:
 jobs:
   # The run's first write. A run that finds the label gone does nothing else. Only the repository owner's label
   # starts a run: anyone can file an issue, and the labels an issue form applies count as the filer's. A ticket
-  # without the `bug` label is an analysis ticket, which factory-build.yml takes.
+  # with neither `bug` nor `refactor` is an analysis ticket, which factory-build.yml takes. The kind picks the
+  # prompt and the proof, so a core ticket with both, or with neither by the time of the claim, goes to a human.
   claim:
-    if: github.event.label.name == 'ready-for-agent' && github.event.sender.login == github.repository_owner && contains(github.event.issue.labels.*.name, 'bug')
+    if: github.event.label.name == 'ready-for-agent' && github.event.sender.login == github.repository_owner && (contains(github.event.issue.labels.*.name, 'bug') || contains(github.event.issue.labels.*.name, 'refactor'))
     # On each job, not the workflow, so a run for any other label never joins the queue and bumps a waiting job.
     concurrency:
       group: factory-${{ github.event.issue.number }}
@@ -38,6 +39,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       claimed: ${{ steps.claim.outputs.claimed }}
+      kind: ${{ steps.claim.outputs.kind }}
       bot: ${{ steps.app.outputs.app-slug }}[bot]
     steps:
       - name: Create the App token
@@ -62,12 +64,21 @@ jobs:
           remove=ready-for-agent
           if grep -qx ready-for-human <<<"$labels"; then remove="$remove,ready-for-human"; fi
           gh issue edit "$ISSUE" --remove-label "$remove"
-          echo "claimed=true" >> "$GITHUB_OUTPUT"
+          kind=$(grep -x -E 'bug|refactor' <<<"$labels" || true)
+          if [ "$(grep -c . <<<"$kind")" != 1 ]; then
+            gh issue comment "$ISSUE" --body "This ticket must carry exactly one kind label, bug or refactor. It carries: $(paste -s -d ' ' - <<<"${kind:-none}"). Fix the labels, then add \`ready-for-agent\` again."
+            gh issue edit "$ISSUE" --add-label ready-for-human
+            exit 0
+          fi
+          {
+            echo "claimed=true"
+            echo "kind=$kind"
+          } >> "$GITHUB_OUTPUT"
 
   # The model's job. GITHUB_TOKEN only reads here, and claude-code-action puts it in the checkout's git config.
   # The model can rewrite anything on this runner, $GITHUB_ENV and $GITHUB_PATH too, so the steps after it take
   # the run's own values from step outputs set before it, and the later jobs take only job outputs and an
-  # artifact. No step here says whether the fix is right: verify and publish do.
+  # artifact. No step here says whether the change is right: verify and publish do.
   work:
     needs: claim
     if: needs.claim.outputs.claimed == 'true'
@@ -98,6 +109,7 @@ jobs:
       scoped: ${{ steps.scope.outputs.scoped }}
       slug: ${{ steps.scope.outputs.slug }}
       branch: ${{ steps.scope.outputs.branch }}
+      scope_id: ${{ steps.scope.outputs.scope_id }}
       base_sha: ${{ steps.branch.outputs.base_sha }}
       proof_applies: ${{ steps.proof.outputs.applies }}
       leaked: ${{ steps.transcript.outputs.leaked }}
@@ -127,15 +139,19 @@ jobs:
         run: uv sync --locked
         working-directory: orchestration
 
-      # scoped=false tells publish the ticket has no valid scope comment, and scoped=open that the comment still
-      # lists a question for the human, as against a step that failed earlier. A build run settles no question
-      # the scope left open.
+      # scoped=false tells publish the ticket has no valid scope comment, scoped=kind that the comment scopes
+      # another kind of ticket than the label says, and scoped=open that the comment still lists a question for
+      # the human, as against a step that failed earlier. A ticket relabelled since its scope run needs a new
+      # one, and a build run settles no question the scope left open. scope_id names the scope this run is built
+      # from, so verify and publish, which read the comment again, can tell whether theirs is the same. It is of
+      # the bytes the glue wrote: --no-filters keeps the checkout's .gitattributes out of it.
       - name: Read the scope comment
         id: scope
         env:
           GH_TOKEN: ${{ github.token }}
           BOT: ${{ needs.claim.outputs.bot }}
           FACTORY: ${{ steps.glue.outputs.dir }}
+          KIND: ${{ needs.claim.outputs.kind }}
         run: |
           raw="$RUNNER_TEMP/raw"
           mkdir -p "$raw" .factory
@@ -146,16 +162,22 @@ jobs:
             echo "scoped=false" >> "$GITHUB_OUTPUT"
             exit 1
           fi
+          if [ "$(sed -n 's/^kind=//p' "$RUNNER_TEMP/scope.out")" != "$KIND" ]; then
+            echo "scoped=kind" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
           if [ "$(sed -n 's/^open_questions=//p' "$RUNNER_TEMP/scope.out")" != 0 ]; then
             echo "scoped=open" >> "$GITHUB_OUTPUT"
             exit 1
           fi
           cp "$RUNNER_TEMP/scope/scope.yaml" "$RUNNER_TEMP/scope/proof.patch" .factory/
           slug=$(sed -n 's/^slug=//p' "$RUNNER_TEMP/scope.out")
+          scope_id=$(git hash-object --no-filters "$RUNNER_TEMP/scope/scope.yaml")-$(git hash-object --no-filters "$RUNNER_TEMP/scope/proof.patch")
           {
             echo "scoped=true"
             echo "slug=$slug"
             echo "branch=factory/$ISSUE-$slug"
+            echo "scope_id=$scope_id"
           } >> "$GITHUB_OUTPUT"
 
       # base_sha is the commit publish applies the model's patch to. The git config is saved for the step that
@@ -175,11 +197,16 @@ jobs:
           cp .git/config "$RUNNER_TEMP/git-config"
 
       # A branch an earlier run built already holds the test. A test that fits neither way means the branch or
-      # the test changed since the scope run, which a human must sort out.
+      # the test changed since the scope run, which a human must sort out. A refactor's proof tests exist
+      # already, so its scope carries no patch, and git refuses an empty one.
       - name: Put the scoped test on the branch
         id: proof
         run: |
           patch="$RUNNER_TEMP/scope/proof.patch"
+          if [ ! -s "$patch" ]; then
+            echo "the scope carries no test to put on the branch"
+            exit 0
+          fi
           if git apply --reverse --check "$patch" 2> /dev/null; then
             echo "the branch already holds the scoped test"
           elif git apply --check "$patch"; then
@@ -235,13 +262,14 @@ jobs:
         id: prompt
         env:
           FACTORY: ${{ steps.glue.outputs.dir }}
+          KIND: ${{ needs.claim.outputs.kind }}
           SLUG: ${{ steps.scope.outputs.slug }}
           BRANCH: ${{ steps.scope.outputs.branch }}
           PR: ${{ steps.review.outputs.pr }}
         run: |
           {
             echo "text<<FACTORY_PROMPT_END"
-            cat "$FACTORY/core-build.md"
+            cat "$FACTORY/$KIND-build.md"
             echo
             echo "## This run"
             echo
@@ -255,7 +283,7 @@ jobs:
       # The run is one turn, and the action exits when the model ends it. So the model gets no background jobs
       # and no tool that waits for a later turn: neither would ever report back. One command gets 30 minutes,
       # which covers every test in a layer.
-      - name: Fix the bug
+      - name: Do the ticket's work
         id: claude
         continue-on-error: true
         uses: anthropics/claude-code-action@v1
@@ -364,8 +392,9 @@ jobs:
           retention-days: 7
 
   # A fresh runner the model never touched, with no token that can write and no secret. It runs the proof: the
-  # scoped test on the branch's base, where it must fail, and on the branch as publish will push it, where it
-  # must pass. It reads the scope comment again, so the test it runs on the base is the one the human approved.
+  # proof tests on the branch's base and on the branch as publish will push it. A bug's scoped test must fail on
+  # the base and pass on the branch, and a refactor's tests must pass on both. It reads the scope comment again,
+  # so the tests it runs on the base are the ones the human approved.
   # This keeps the model's turn away from the proof. It does not stop a patch written to cheat: the code of the
   # base and of the patch runs here as the runner's own user and could forge what the job reports. So nothing
   # is cached, that code gets no token and no file that steers the job, and the diff a human reviews stays the
@@ -441,13 +470,17 @@ jobs:
 
       # The glue runs from a folder of its own, since uv looks for a .venv, a .python-version or a config in
       # its folder and above, and the checkout holds the base's and then the model's files. An install runs
-      # package scripts of the code under test, so it gets no file that steers this job either.
+      # package scripts of the code under test, so it gets no file that steers this job either. The ticket's
+      # label, as claim read it, says which proof the change needs, so a scope comment of another kind proves
+      # nothing here. Nor does one other than the comment work built the branch from.
       - name: Run the proof
         id: proof
         env:
           BOT: ${{ needs.claim.outputs.bot }}
           GLUE: ${{ steps.glue.outputs.dir }}
           BASE_SHA: ${{ needs.work.outputs.base_sha }}
+          TICKET_KIND: ${{ needs.claim.outputs.kind }}
+          SCOPE_ID: ${{ needs.work.outputs.scope_id }}
         run: |
           scope="$RUNNER_TEMP/scope"
           patch="$RUNNER_TEMP/out/changes.patch"
@@ -456,13 +489,21 @@ jobs:
           install() { env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STATE -u GITHUB_STEP_SUMMARY uv run --project orchestration bj install; }
           stop() { printf 'status=failed\nkind=%s\ndetail=%s\n' "$1" "$2" | tee -a "$GITHUB_OUTPUT"; exit 0; }
 
-          glue core-extract "$RUNNER_TEMP/comments.json" "$BOT" "$scope" > /dev/null || stop not_run "the ticket has no valid scope comment"
+          glue core-extract "$RUNNER_TEMP/comments.json" "$BOT" "$scope" > "$RUNNER_TEMP/scope.out" || stop not_run "the ticket has no valid scope comment"
+          if [ "$(sed -n 's/^kind=//p' "$RUNNER_TEMP/scope.out")" != "$TICKET_KIND" ]; then
+            stop not_run "the newest scope comment is for another kind of ticket than this ticket's label"
+          fi
+          if [ "$(git hash-object --no-filters "$scope/scope.yaml")-$(git hash-object --no-filters "$scope/proof.patch")" != "$SCOPE_ID" ]; then
+            stop not_run "the newest scope comment is not the one this run was built from"
+          fi
           git fetch --quiet origin "$BASE_SHA"
           base=$(git merge-base "$GITHUB_SHA" "$BASE_SHA") || stop not_run "the branch shares no commit with the default branch"
 
-          # The branch's base with the scoped test alone.
+          # The branch's base with a bug's scoped test alone. A refactor's scope carries no patch to apply.
           git checkout --quiet --detach "$base"
-          git apply "$scope/proof.patch" || stop not_run "the scoped test does not apply to the branch's base"
+          if [ -s "$scope/proof.patch" ]; then
+            git apply "$scope/proof.patch" || stop not_run "the scoped test does not apply to the branch's base"
+          fi
           install || stop not_run "bj install failed on the branch's base"
           glue proof-run "$scope" "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/red.tsv" || stop not_run "the scoped test could not run on the branch's base"
           cat "$RUNNER_TEMP/red.tsv"
@@ -565,7 +606,8 @@ jobs:
       # the check cannot read counts against it; then git applies the patch to the index and git's own
       # listing of what it staged is checked again. Every changed file is searched for the secret and its
       # common encodings, with the lists NUL-separated so a quoted path cannot hide a file. Any finding
-      # ends the run before anything is pushed.
+      # ends the run before anything is pushed. With rename detection off a move reads as a delete and a
+      # create, each with its mode, so a moved file gets the same checks as a new one.
       - name: Apply the model's changes
         id: apply
         if: needs.work.result == 'success'
@@ -586,7 +628,7 @@ jobs:
           git -c core.hooksPath=/dev/null apply --index "$patch"
           # git is the authority on what the patch did; the header check above is only an extra layer.
           git diff --cached -z --name-only --no-renames > "$RUNNER_TEMP/staged-paths"
-          git diff --cached --summary > "$RUNNER_TEMP/staged-summary"
+          git diff --cached --summary --no-renames > "$RUNNER_TEMP/staged-summary"
           git diff --cached -z --numstat --no-renames > "$RUNNER_TEMP/staged-numstat"
           if ! problems=$(python3 -I "$GLUE/factory.py" staged-check "$RUNNER_TEMP/staged-paths" "$RUNNER_TEMP/staged-summary" "$RUNNER_TEMP/staged-numstat" 2>&1 >/dev/null); then
             echo "forbidden=$problems" >> "$GITHUB_OUTPUT"
@@ -600,11 +642,13 @@ jobs:
           fi
 
       # The model can edit the test it must pass, and an old test that stands in its way. So the default
-      # branch's glue reads the scope comment again and, as data, compares each proof test file on the branch
-      # with the branch's base plus the scoped patch, and lists what the branch changed since that base: a
-      # proof file that differs, or an existing test the scope does not list, is a mismatch whatever verify
-      # said. A check that cannot run leaves the fix unproven. uv brings the PyYAML that orchestration/uv.lock
-      # pins, and runs from a folder of its own, since the checkout holds the model's files now.
+      # branch's glue reads the scope comment again and, as data, compares each of a bug's proof test files on
+      # the branch with the branch's base plus the scoped patch, and lists what the branch changed since that
+      # base: a proof file that differs, or an existing test the scope does not list, is a mismatch whatever
+      # verify said. A refactor's scope carries no patch, so its base stays as checked out. A check that cannot
+      # run, a scope comment of another kind than the ticket's label, or one other than the comment work built
+      # the branch from, leaves the fix unproven. uv brings the PyYAML that orchestration/uv.lock pins, and runs
+      # from a folder of its own, since the checkout holds the model's files now.
       - name: Check the shipped proof against the scope
         id: proofcheck
         if: needs.work.result == 'success'
@@ -613,6 +657,8 @@ jobs:
           BOT: ${{ needs.claim.outputs.bot }}
           GLUE: ${{ steps.glue.outputs.dir }}
           BASE_SHA: ${{ needs.work.outputs.base_sha }}
+          TICKET_KIND: ${{ needs.claim.outputs.kind }}
+          SCOPE_ID: ${{ needs.work.outputs.scope_id }}
         run: |
           err="$RUNNER_TEMP/proof.err"
           mkdir -p "$RUNNER_TEMP/neutral"
@@ -620,10 +666,18 @@ jobs:
           stop() { printf 'status=failed\nkind=not_run\ndetail=the proof check could not run: %s\n' "$1" | tee -a "$GITHUB_OUTPUT"; exit 0; }
 
           gh api --paginate --slurp "repos/$GH_REPO/issues/$ISSUE/comments" > "$RUNNER_TEMP/comments.json"
-          glue core-extract "$RUNNER_TEMP/comments.json" "$BOT" "$RUNNER_TEMP/scope" > /dev/null 2> "$err" || stop "$(grep -v '^ *$' "$err" | tail -n 1 | cut -c 1-400)"
+          glue core-extract "$RUNNER_TEMP/comments.json" "$BOT" "$RUNNER_TEMP/scope" > "$RUNNER_TEMP/scope.out" 2> "$err" || stop "$(grep -v '^ *$' "$err" | tail -n 1 | cut -c 1-400)"
+          if [ "$(sed -n 's/^kind=//p' "$RUNNER_TEMP/scope.out")" != "$TICKET_KIND" ]; then
+            stop "the newest scope comment is for another kind of ticket than this ticket's label"
+          fi
+          if [ "$(git hash-object --no-filters "$RUNNER_TEMP/scope/scope.yaml")-$(git hash-object --no-filters "$RUNNER_TEMP/scope/proof.patch")" != "$SCOPE_ID" ]; then
+            stop "the newest scope comment is not the one this run was built from"
+          fi
           base=$(git merge-base "$GITHUB_SHA" "$BASE_SHA") || stop "the branch shares no commit with the default branch"
           git worktree add --quiet --detach "$RUNNER_TEMP/scoped" "$base"
-          git -C "$RUNNER_TEMP/scoped" -c core.hooksPath=/dev/null apply "$RUNNER_TEMP/scope/proof.patch" || stop "the scoped test does not apply to the branch's base"
+          if [ -s "$RUNNER_TEMP/scope/proof.patch" ]; then
+            git -C "$RUNNER_TEMP/scoped" -c core.hooksPath=/dev/null apply "$RUNNER_TEMP/scope/proof.patch" || stop "the scoped test does not apply to the branch's base"
+          fi
           git diff --cached -z --name-status --no-renames "$base" > "$RUNNER_TEMP/changes"
           result=$(glue proof-check "$RUNNER_TEMP/scope" "$RUNNER_TEMP/scoped" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/changes" 2> "$err") || stop "$(grep -v '^ *$' "$err" | tail -n 1 | cut -c 1-400)"
           printf '%s\n' "$result" | tee -a "$GITHUB_OUTPUT"
@@ -636,11 +690,14 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           BOT: ${{ steps.app.outputs.app-slug }}[bot]
+          TICKET_KIND: ${{ needs.claim.outputs.kind }}
         run: |
+          verb=fix
+          if [ "$TICKET_KIND" = refactor ]; then verb=refactor; fi
           if ! git diff --cached --quiet; then
             bot_id=$(gh api "/users/$BOT" --jq .id)
             git -c core.hooksPath=/dev/null -c user.name="$BOT" -c user.email="$bot_id+$BOT@users.noreply.github.com" \
-              commit --no-verify -q -m "factory: fix #$ISSUE $SLUG" -m "Co-Authored-By: Claude <noreply@anthropic.com>"
+              commit --no-verify -q -m "factory: $verb #$ISSUE $SLUG" -m "Co-Authored-By: Claude <noreply@anthropic.com>"
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           # The token travels in a header, as actions/checkout sends it, never in the URL git prints.
@@ -787,6 +844,8 @@ jobs:
             message="The build run did not push: \`$BRANCH\` moved while the run worked, and the run never forces a push. See run $RUN_URL."
           elif [ "$SCOPED" = false ]; then
             message="The build run found no valid scope comment from the factory, so the ticket needs a scope run first: add \`scope\`. See run $RUN_URL."
+          elif [ "$SCOPED" = kind ]; then
+            message="The newest scope comment is for another kind of ticket than this ticket's label. Add \`scope\` again. See run $RUN_URL."
           elif [ "$SCOPED" = open ]; then
             message="The scope comment still lists open questions, and a build run settles none. Answer them on the ticket, then add \`scope\` again. See run $RUN_URL."
           elif [ "$PROOF_APPLIES" = false ]; then

@@ -111,15 +111,15 @@ A GitHub issue the factory works on: an analysis ticket, filed through the Analy
 _Avoid_: issue (when speaking of the factory), task, job
 
 **Core ticket**:
-A ticket that asks for a change to the repo's own code, not for an analysis. Its kind label says which kind. Bug, set by the Bug form, is the one kind so far.
+A ticket that asks for a change to the repo's own code, not for an analysis. Its kind label says which kind: bug, set by the Bug form, or refactor, set by the Refactor form. It carries exactly one.
 _Avoid_: dev ticket, code ticket
 
 **Scope run**:
-The factory run that reads a ticket and posts the scope comment. For an analysis ticket it picks an eval window and computes the reference from an oracle. For a bug ticket it reproduces the bug as the proof. It writes nothing in the repo.
+The factory run that reads a ticket and posts the scope comment. For an analysis ticket it picks an eval window and computes the reference from an oracle. For a bug ticket it reproduces the bug as the proof. For a refactor ticket it names the existing tests that make the proof. It writes nothing in the repo.
 _Avoid_: triage run, planning run
 
 **Build run**:
-The factory run that does what a scoped ticket asks and opens a draft PR. For an analysis ticket it drives the bj skill to build the pipeline and verifies it against the reference on the eval window. For a bug ticket it fixes the bug until the proof passes.
+The factory run that does what a scoped ticket asks and opens a draft PR. For an analysis ticket it drives the bj skill to build the pipeline and verifies it against the reference on the eval window. For a bug ticket it fixes the bug until the proof passes. For a refactor ticket it changes the code's shape and keeps the proof passing.
 _Avoid_: implementer run, agent run
 
 **Oracle**:
@@ -135,9 +135,9 @@ The day or few thousand blocks a scope run picks, small enough to load on a runn
 _Avoid_: sample, test range
 
 **Proof**:
-The failing test a scope run writes for a bug ticket. The build run must make it pass without changing it: it fails on the branch's base, passes on the branch, and ships byte for byte. It stands where the reference stands for an analysis ticket.
+What a core ticket's build run must match, as its scope run set it. For a bug ticket, the failing test the scope run writes: the build run must make it pass without changing it, so it fails on the branch's base, passes on the branch, and ships byte for byte. For a refactor ticket, the existing tests the scope run names: they pass on the branch's base and must pass on the branch. It stands where the reference stands for an analysis ticket.
 _Avoid_: repro, regression test (for the scoped test itself)
 
 **Scope comment**:
-The one comment a scope run posts: a marker, prose for the human and a `yaml` block, then a `csv` block with the reference for an analysis ticket, or a `diff` block with the proof for a bug ticket. The build run reads the newest one by machine.
+The one comment a scope run posts: a marker, prose for the human and a `yaml` block, then a `csv` block with the reference for an analysis ticket, or a `diff` block with the proof for a bug ticket. A refactor ticket's has no second block, since its proof tests are on the base already. The build run reads the newest one by machine.
 _Avoid_: scope report, plan comment

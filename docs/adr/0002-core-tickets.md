@@ -3,6 +3,8 @@
 Date: 2026-11-29
 Status: Accepted
 
+Refactor tickets joined on 2026-11-30, with existing tests as their proof: the scope run names them, and they must pass on the branch's base and on the branch. `docs/agents/factory.md` has their contract. The text below is the original record.
+
 ## Context
 
 ADR 0001 lets the factory turn an analysis ticket into a pipeline PR. Work on the core of the repo (`ingestion/lib`, the `bj` CLI, the Dagster code, the docs) still needs hands at the keyboard for every bug, feature and refactor.
