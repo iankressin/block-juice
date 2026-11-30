@@ -22,7 +22,7 @@ A build run must not grade its own work. An analysis ticket solves this with a r
 
 The scope run sets what the build run must match. That is the **proof**. It rests on two checks, and a machine runs both:
 
-1.  **New tests fail on the base.** Take the commit where the branch left the default branch, add only the tests in question, and run them. Each must fail. A test that passes before the change proves nothing about it.
+1.  **New tests fail on the base.** For a bug or an enhancement, take the commit where the branch left the default branch, add only the tests in question, and run them. Each must fail. A test that passes before the change proves nothing about it. A refactor adds no test: its proof tests exist on the base, and each must pass there and on the branch.
 2.  **The base's tests pass on the branch's code.** The build run may change no test file, shared test helper or test settings file the base holds, and may add no test settings file, apart from those the scope comment lists. With none changed, CI's TypeScript and Python tests on the PR are the base's tests on the branch's code. So a build run cannot pass by weakening an old test.
 
 | Check | Bug (built) | Enhancement | Refactor (built) |
@@ -120,7 +120,7 @@ Later, in order of likely need: a decompose task for a spec too big for one buil
 ## Limits
 
 *   CI holds no chain data. A core change to a mart or a macro can move a merged answer while every check passes. The human reruns `bj answer <slug> --eval` for each answer `bj questions --affected` lists.
-*   The proof shows that tests changed from failing to passing. It does not show that the tests are the right ones. The human's reading of the scope comment and of the PR is the guard for that.
+*   A bug's or an enhancement's proof shows that tests changed from failing to passing, and a refactor's that tests which passed before the change still pass. Neither shows that the tests are the right ones. The human's reading of the scope comment and of the PR is the guard for that.
 *   A bug or a refactor that only a dbt model or macro shows cannot be scoped yet: no proof test can sit in the dbt project.
 *   `verify` keeps the model's turn away from the proof. It does not stop a patch written to cheat: the code of the base and of the patch runs there as the runner's own user and could forge what the job reports. The job holds nothing to steal, and a human's review of the diff is the guard for its result.
 *   The guard list covers the usual ways to change what a check checks, not every way.
