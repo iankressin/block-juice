@@ -708,7 +708,8 @@ def test_a_diff_block_in_a_refactors_prose_is_not_a_proof(tmp_path, capsys):
     ("scope", "patch", "kind", "error"),
     [
         (REFACTOR_SCOPE, None, "bug", "the scope is for a refactor ticket, but this ticket is labelled bug"),
-        (CORE_SCOPE, PROOF_PATCH, "refactor", "the scope is for a bug ticket, but this ticket is labelled refactor"),
+        # A refactor ticket's scope run cuts no patch, so a bug's scope there comes with none.
+        (CORE_SCOPE, None, "refactor", "the scope is for a bug ticket, but this ticket is labelled refactor"),
     ],
 )
 def test_a_scope_of_another_kind_than_the_tickets_label_posts_no_comment(tmp_path, capsys, scope, patch, kind, error):
@@ -969,6 +970,14 @@ def test_a_proof_test_a_refactor_lists_is_named_for_the_reviewer(tmp_path, capsy
     scope = REFACTOR_SCOPE.replace("tests_may_change: []", f"tests_may_change: [{PROOF_TEST}]")
     code, out = proof_check(tmp_path, capsys, shipped_test=SCOPED_TEST + "// edited\n", changes=[("M", PROOF_TEST)], scope=scope, patch=None)
     assert (code, out) == (0, f"guards={PROOF_TEST}\n")
+
+
+def test_a_proof_test_a_refactor_lists_must_still_ship_at_its_path(tmp_path, capsys):
+    # verify runs the proof tests at the scope's paths, so publish checks as data that each still ships there.
+    scope = REFACTOR_SCOPE.replace("tests_may_change: []", f"tests_may_change: [{PROOF_TEST}]")
+    changes = [("D", PROOF_TEST), ("A", "ingestion/lib/src/sorting/sort.test.ts")]
+    code, out = proof_check(tmp_path, capsys, shipped_test=None, changes=changes, scope=scope, patch=None)
+    assert (code, out) == (0, f"guards={PROOF_TEST}\nstatus=failed\nkind=mismatch\ndetail={PROOF_TEST} is missing\n")
 
 
 # The prose is the model's. It must not change what a build run reads, or what the human sees.

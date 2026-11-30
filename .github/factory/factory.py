@@ -915,11 +915,14 @@ def core_comment_command(folder: Path, base: str, ticket_kind: str) -> str:
     prose = read_text(folder / "comment.md")
     if not prose.strip():
         raise Invalid(f"{folder / 'comment.md'} is empty")
-    kind = core_check(scope_yaml, proof_patch)["kind"]
     # The model writes scope.yaml, and the ticket's label says what the ticket is. A bug's scope that says
-    # refactor would hold the ticket to tests that pass on the base, which prove nothing about the bug.
-    if kind != ticket_kind:
-        raise Invalid(f"the scope is for a {kind} ticket, but this ticket is labelled {ticket_kind}")
+    # refactor would hold the ticket to tests that pass on the base, which prove nothing about the bug. The kinds
+    # are compared before the scope's own check: no step cuts a patch on a refactor ticket, so a bug's scope
+    # there would fail that check on the empty patch, and the human would hear the wrong reason.
+    scope = load_yaml(scope_yaml, "scope.yaml")
+    if isinstance(scope, dict) and scope.get("kind") in KINDS and scope["kind"] != ticket_kind:
+        raise Invalid(f"the scope is for a {scope['kind']} ticket, but this ticket is labelled {ticket_kind}")
+    kind = core_check(scope_yaml, proof_patch)["kind"]
     # The human reads the test in this comment, so the prose above it must not hide or garble it: GitHub
     # drops everything after an open HTML comment, and an open fence turns what follows into its own text.
     if "<!--" in prose:
@@ -978,7 +981,10 @@ def proof_check_command(scope_dir: Path, scoped: Path, shipped: Path, changes_fi
     # and no patch made a copy to hold them to.
     refactor = scope["kind"] == "refactor"
     unlisted, guards = guard_changes(list(zip(fields[::2], fields[1::2])), [] if refactor else tests, scope["tests_may_change"])
-    found = [] if refactor else shipped_proof_differences(tests, scoped, shipped)
+    # No patch made a refactor's proof tests, so no file is compared byte for byte. Each must still ship at the
+    # scope's path, where verify ran it, and publish checks that as data, as it does for a bug's.
+    missing = [f"{test} is missing" for test in tests if (shipped / test).is_symlink() or not (shipped / test).is_file()]
+    found = missing if refactor else shipped_proof_differences(tests, scoped, shipped)
     if unlisted:
         found.append(f"the branch changes tests the scope does not list: {', '.join(unlisted)}")
     output = f"guards={one_line(', '.join(guards) or 'none')}\n"
