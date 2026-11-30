@@ -908,7 +908,7 @@ def core_tests_command(scope_file: Path) -> str:
     return "".join(f"{test}\n" for test in scope["proof"]["tests"])
 
 
-def core_comment_command(folder: Path, base: str) -> str:
+def core_comment_command(folder: Path, base: str, ticket_kind: str) -> str:
     if not re.fullmatch(r"[0-9a-f]{7,40}", base):
         raise Invalid(f"--base must be a commit id, not {base!r}")
     scope_yaml, proof_patch = read_text(folder / "scope.yaml"), read_patch(folder)
@@ -916,6 +916,10 @@ def core_comment_command(folder: Path, base: str) -> str:
     if not prose.strip():
         raise Invalid(f"{folder / 'comment.md'} is empty")
     kind = core_check(scope_yaml, proof_patch)["kind"]
+    # The model writes scope.yaml, and the ticket's label says what the ticket is. A bug's scope that says
+    # refactor would hold the ticket to tests that pass on the base, which prove nothing about the bug.
+    if kind != ticket_kind:
+        raise Invalid(f"the scope is for a {kind} ticket, but this ticket is labelled {ticket_kind}")
     # The human reads the test in this comment, so the prose above it must not hide or garble it: GitHub
     # drops everything after an open HTML comment, and an open fence turns what follows into its own text.
     if "<!--" in prose:
@@ -1012,6 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
     core_comment = commands.add_parser("core-comment", help="check comment.md, scope.yaml and proof.patch in <dir>, then print a core ticket's scope comment")
     core_comment.add_argument("dir", type=Path)
     core_comment.add_argument("--base", required=True, help="the commit the workflow ran the proof on")
+    core_comment.add_argument("--kind", required=True, choices=KINDS, help="the ticket's kind label")
     core_extract = commands.add_parser("core-extract", help="write the latest scope comment's scope.yaml and proof.patch to <dir>, check them, print slug=, kind= and open_questions=")
     core_extract.add_argument("comments", type=Path, help="the ticket's comments, from gh api --paginate --slurp")
     core_extract.add_argument("bot", help="the App's login, <app-slug>[bot]")
@@ -1061,7 +1066,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "core-tests":
             output = core_tests_command(args.scope)
         elif args.command == "core-comment":
-            output = core_comment_command(args.dir, args.base)
+            output = core_comment_command(args.dir, args.base, args.kind)
         elif args.command == "core-extract":
             output = core_extract_command(args.comments, args.bot, args.dir)
         elif args.command == "proof-run":

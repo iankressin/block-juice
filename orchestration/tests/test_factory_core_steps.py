@@ -134,6 +134,29 @@ def read_scope_step(tmp_path, comment_kind, ticket_kind):
     return outputs, code
 
 
+def post_scope_step(tmp_path, ticket_kind):
+    """Runs the scope run's "Check the scope and post the comment" on ticket 12, labelled `ticket_kind`, with a
+    refactor's valid scope folder and a proof that held on the base. The step runs the glue from the checkout,
+    which here is a link to this repo's. Returns the step's exit code and the gh calls it made."""
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github/factory").symlink_to(REPO / ".github/factory")
+    (tmp_path / ".factory").mkdir()
+    (tmp_path / ".factory/scope.yaml").write_text(SCOPES["refactor"])
+    (tmp_path / ".factory/comment.md").write_text("The split moves no behaviour.\n")
+    uv = tmp_path / "bin/uv"
+    uv.parent.mkdir()
+    uv.write_text(FAKE_UV.format(python=shlex.quote(sys.executable)))
+    uv.chmod(0o755)
+    (tmp_path / "runner").mkdir()
+    env = {
+        "RUNNER_TEMP": str(tmp_path / "runner"), "GITHUB_SHA": BASE, "ISSUE": "12", "GH_TOKEN": "token",
+        "KIND": ticket_kind, "RED": "passed", "RED_DETAIL": "",
+    }
+    code, _, _ = run_step("factory-core-scope.yml", "publish", "Check the scope and post the comment", env, tmp_path)
+    log = tmp_path / "gh.log"
+    return code, log.read_text() if log.exists() else ""
+
+
 def put_proof_step(tmp_path, patch):
     """Runs "Put the scoped test on the branch" in a scratch repo, with `patch` as the scope's proof.patch.
     Returns the step's exit code and the last line it printed."""
@@ -171,6 +194,19 @@ def test_a_build_run_reads_a_scope_comment_of_its_tickets_kind(tmp_path, kind):
 def test_a_build_run_refuses_a_scope_comment_of_another_kind(tmp_path):
     outputs, code = read_scope_step(tmp_path, comment_kind="bug", ticket_kind="refactor")
     assert (outputs, code) == ({"scoped": "kind"}, 1)
+
+
+def test_a_scope_run_posts_no_scope_of_another_kind_than_the_tickets_label(tmp_path):
+    code, calls = post_scope_step(tmp_path, ticket_kind="bug")
+    assert (code, calls) == (1, "")
+    # The hand-off quotes this file to the ticket.
+    error = "factory.py core-comment: the scope is for a refactor ticket, but this ticket is labelled bug\n"
+    assert (tmp_path / "runner/scope-check.txt").read_text() == error
+
+
+def test_a_scope_run_posts_a_scope_of_the_tickets_kind(tmp_path):
+    code, calls = post_scope_step(tmp_path, ticket_kind="refactor")
+    assert (code, calls) == (0, f"issue comment 12 --body-file {tmp_path}/runner/scope-comment.md\n")
 
 
 def test_a_bugs_build_run_puts_its_test_on_the_branch(tmp_path):

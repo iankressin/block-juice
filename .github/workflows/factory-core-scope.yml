@@ -334,15 +334,17 @@ jobs:
         run: uv run --project orchestration python .github/factory/factory.py scrub .factory CLAUDE_CODE_OAUTH_TOKEN
 
       # The comment goes out only if the files keep the contract and the work job saw the proof hold on the base.
+      # The ticket's kind comes from its label, as claim read it, never from scope.yaml, which the model wrote.
       - name: Check the scope and post the comment
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
+          KIND: ${{ needs.claim.outputs.kind }}
           RED: ${{ needs.work.outputs.red }}
           RED_DETAIL: ${{ needs.work.outputs.red_detail }}
         run: |
           errors="$RUNNER_TEMP/scope-check.txt"
           checked=0
-          uv run --project orchestration python .github/factory/factory.py core-comment .factory --base "$GITHUB_SHA" > "$RUNNER_TEMP/scope-comment.md" 2> "$errors" || checked=$?
+          uv run --project orchestration python .github/factory/factory.py core-comment .factory --base "$GITHUB_SHA" --kind "$KIND" > "$RUNNER_TEMP/scope-comment.md" 2> "$errors" || checked=$?
           cat "$errors" >&2
           if [ "$checked" -ne 0 ]; then exit 1; fi
           if [ "$RED" != passed ]; then
