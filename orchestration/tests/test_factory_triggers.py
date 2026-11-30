@@ -20,7 +20,7 @@ WORKFLOWS = [
     REPO / ".github/workflows/factory-core-scope.yml",
     REPO / ".github/workflows/factory-core-build.yml",
 ]
-FORMS = [REPO / ".github/ISSUE_TEMPLATE/analysis.yml", REPO / ".github/ISSUE_TEMPLATE/bug.yml"]
+FORMS = [REPO / ".github/ISSUE_TEMPLATE" / name for name in ("analysis.yml", "bug.yml", "refactor.yml")]
 CLAIM_IF = re.compile(
     r"github\.event\.label\.name == '([a-z-]+)' && github\.event\.sender\.login == github\.repository_owner"
     r" && (!?)\(contains\(github\.event\.issue\.labels\.\*\.name, 'bug'\)"
@@ -80,6 +80,14 @@ def test_the_bug_form_sends_its_ticket_to_the_core_runs_and_the_analysis_form_do
     labels = {path.name: set(yaml.safe_load(path.read_text())["labels"]) for path in FORMS}
     assert "bug" in labels["bug.yml"]
     assert "bug" not in labels["analysis.yml"]
+
+
+def test_each_kind_has_a_form_that_sets_its_label_and_a_prompt_for_each_run():
+    for kind in factory.KINDS:
+        form = yaml.safe_load((REPO / ".github/ISSUE_TEMPLATE" / f"{kind}.yml").read_text())
+        assert set(form["labels"]) == {"needs-triage", kind}
+        for run in ("scope", "build"):
+            assert (REPO / ".github/factory" / f"{kind}-{run}.md").is_file(), f"{kind}-{run}.md"
 
 
 BUILDS = [path for path in WORKFLOWS if path.name.endswith("build.yml")]

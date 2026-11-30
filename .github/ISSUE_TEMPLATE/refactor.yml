@@ -1,0 +1,47 @@
+name: Refactor
+description: Ask to change how BlockJuice's code is laid out, with what it does left the same. A scope run names the tests that hold the behaviour, and comments.
+labels: [needs-triage, refactor]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Filing this form starts nothing. The repository owner reads the ticket and adds `scope` to start a scope
+        run, which names the tests that hold the behaviour and posts them in one comment. Only the owner's `scope`
+        and `ready-for-agent` labels start a run. docs/agents/factory.md has the whole loop.
+  - type: textarea
+    id: change
+    attributes:
+      label: What to change
+      description: The code to move, split, merge or rename, and the shape you want it in.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: What the new shape makes easier, or what the old one makes hard.
+    validations:
+      required: true
+  - type: textarea
+    id: stays
+    attributes:
+      label: What must stay the same
+      description: The behaviour, the public interface and the README contract the change must keep. Name the tests that hold them, if you know.
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where
+      description: The layer the code is in, if you know.
+      options:
+        - ingestion
+        - transformation
+        - orchestration and the bj CLI
+        - not sure
+      default: 3
+  - type: textarea
+    id: out
+    attributes:
+      label: Out of scope
+      description: What the change must leave alone, if anything.
