@@ -34,7 +34,7 @@ This run is one turn, and nobody reads your messages. When you end the turn the 
 
 ## Do
 
-1. Run each proof test before you change anything: `pnpm -C <package folder> exec tsx --test src/<file>.test.ts`, or `uv run --project orchestration pytest orchestration/tests/<file>.py`. Each passes at the start. If one fails, stop (below): the code is no longer what the scope run saw.
+1. Run each proof test before you change anything: `pnpm -C <package folder> exec tsx --test src/<file>.test.ts`, or `uv run --project orchestration pytest orchestration/tests/<file>.py`. On a new branch each must pass: if one fails there, the code is no longer what the scope run saw, so stop (below). On a branch that holds an earlier run's work, which `.factory/issue.md` shows with a "Review of PR" section, one may fail already. Then address the review, find what the earlier change broke, and fix it in the code. Change the test only when `tests_may_change` lists it, and only where a path or a name it uses moved.
 2. Read the code `files` names, and the scope comment's account of what moves where.
 3. Change structure only: move, split, merge or rename as the scope says. Add no behaviour, no option and no new public name the scope did not list. Don't change code the scope does not name. Match the file you are in.
 4. You may move a file. Never change a file's mode, add an executable file or a symlink, or touch `.github/`: the workflow refuses such a change and pushes nothing.
@@ -57,4 +57,4 @@ This run is one turn, and nobody reads your messages. When you end the turn the 
 
 ## Stop
 
-Stop when the proof tests pass, the layer checks pass and `result.md` is written. Stop too after the third fix attempt, or when a blocker needs a human: a proof test fails before you change anything, a proof test cannot pass unless what it asserts changes, the refactor needs a change under `.github/`, or the right shape is a design choice the scope did not settle. Then write `result.md` with what you changed, what failed and what the human must decide.
+Stop when the proof tests pass, the layer checks pass and `result.md` is written. Stop too after the third fix attempt, or when a blocker needs a human: a proof test fails on a new branch before you change anything, a proof test cannot pass unless what it asserts changes, the refactor needs a change under `.github/`, or the right shape is a design choice the scope did not settle. Then write `result.md` with what you changed, what failed and what the human must decide.
