@@ -41,7 +41,7 @@ Pick 1 to 4 test files that exist on this commit and exercise the code the refac
 
 When you end the turn, leave no file changed outside `.factory/`. The workflow drops every change and runs the proof tests on this commit as it stands. Do not run git or gh.
 
-List under `tests_may_change` each existing test that must change because a path or a name it uses moves, a proof test too, and give the reason for each in the comment. A test file that moves with its code counts: list its old path, and its new one too unless it is a `test_*.py` or a `*.test.ts`. A build run that changes a test you did not list fails its proof. The same goes for a helper tests share (`*.fixture.ts`) and for a file that says how tests run (`conftest.py`, `pytest.ini`, `.npmrc`): list one only when the refactor cannot do without the change. `tests_may_change` takes tests, those helpers and those files, and nothing else.
+List under `tests_may_change` each existing test that must change because a path or a name it uses moves, a proof test too, and give the reason for each in the comment. A test file that moves with its code counts: list its old path, and its new one too when it stays in a test folder, unless it is a `test_*.py` or a `*.test.ts`. A build run that changes a test you did not list fails its proof. The same goes for a helper tests share (`*.fixture.ts`) and for a file that says how tests run (`conftest.py`, `pytest.ini`, `.npmrc`): list one only when the refactor cannot do without the change. `tests_may_change` takes tests, those helpers and those files, and nothing else.
 
 A refactor that only a dbt model, a dbt macro or an analysis can show has no place among the three above. Stop (below) and say so: this run cannot scope it yet.
 
