@@ -1021,7 +1021,7 @@ def main(argv: list[str] | None = None) -> int:
     proof_run_parser.add_argument("tree", type=Path)
     proof_verdict_parser = commands.add_parser("proof-verdict", help="print status=, kind= (passed, mismatch or not_run) and detail= from what proof-run printed on the base and, when given, on the branch")
     proof_verdict_parser.add_argument("scope_dir", type=Path)
-    proof_verdict_parser.add_argument("red", type=Path, help="proof-run's output on the base with the scoped test")
+    proof_verdict_parser.add_argument("red", type=Path, help="proof-run's output on the base, with a bug's scoped test applied")
     proof_verdict_parser.add_argument("green", type=Path, nargs="?", help="proof-run's output on the branch")
     proof_check_parser = commands.add_parser(
         "proof-check",
@@ -1029,7 +1029,7 @@ def main(argv: list[str] | None = None) -> int:
         "the one in <scoped>, or when <changes> names an existing test the scope does not list",
     )
     proof_check_parser.add_argument("scope_dir", type=Path)
-    proof_check_parser.add_argument("scoped", type=Path, help="a checkout of the branch's base with proof.patch applied")
+    proof_check_parser.add_argument("scoped", type=Path, help="a checkout of the branch's base, with a bug's proof.patch applied; a refactor's scope has none")
     proof_check_parser.add_argument("shipped", type=Path, help="a checkout of the branch as the run will push it")
     proof_check_parser.add_argument("changes", type=Path, help="git diff -z --name-status --no-renames, from the branch's base")
     model_error_parser = commands.add_parser("model-error", help="print the error a Claude Code run ended with, from its execution log, or nothing")

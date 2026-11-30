@@ -1,7 +1,8 @@
 """Who can start a factory run: the repository owner, by adding a label. Anyone can file an issue, and the labels
-an issue form applies count as the filer's. Which run a label starts: the ticket's `bug` label decides, so one
-label starts one run."""
+an issue form applies count as the filer's. Which run a label starts: the ticket's kind label, `bug` or `refactor`,
+decides, so one label starts one run."""
 
+import importlib.util
 import re
 from collections import Counter
 from pathlib import Path
@@ -10,6 +11,9 @@ import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("factory", REPO / ".github" / "factory" / "factory.py")
+factory = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(factory)
 WORKFLOWS = [
     REPO / ".github/workflows/factory-scope.yml",
     REPO / ".github/workflows/factory-build.yml",
@@ -19,7 +23,8 @@ WORKFLOWS = [
 FORMS = [REPO / ".github/ISSUE_TEMPLATE/analysis.yml", REPO / ".github/ISSUE_TEMPLATE/bug.yml"]
 CLAIM_IF = re.compile(
     r"github\.event\.label\.name == '([a-z-]+)' && github\.event\.sender\.login == github\.repository_owner"
-    r" && (!?)contains\(github\.event\.issue\.labels\.\*\.name, 'bug'\)"
+    r" && (!?)\(contains\(github\.event\.issue\.labels\.\*\.name, 'bug'\)"
+    r" \|\| contains\(github\.event\.issue\.labels\.\*\.name, 'refactor'\)\)"
 )
 
 
@@ -28,9 +33,10 @@ def jobs(path):
 
 
 def claim(path):
-    """The label that starts the workflow, and whether it takes a ticket labelled `bug` or one without it."""
+    """The label that starts the workflow, and whether it takes a core ticket, one with a kind label, or an
+    analysis ticket, one without."""
     label, negated = CLAIM_IF.fullmatch(jobs(path)["claim"]["if"]).groups()
-    return label, "analysis" if negated else "bug"
+    return label, "analysis" if negated else "core"
 
 
 @pytest.mark.parametrize("path", WORKFLOWS, ids=lambda path: path.name)
@@ -52,9 +58,15 @@ def test_the_model_reads_the_ticket_as_it_was_when_the_owner_added_the_label(pat
     assert 'issues/$ISSUE" >' not in scripts, "work fetches the issue again, so an edit after the label reaches the model"
 
 
-def test_one_label_starts_one_run_on_a_ticket_of_either_kind():
+def test_one_label_starts_one_run_on_a_ticket_of_any_kind():
     starts = Counter(claim(path) for path in WORKFLOWS)
-    assert starts == {(label, kind): 1 for label in ("scope", "ready-for-agent") for kind in ("analysis", "bug")}
+    assert starts == {(label, side): 1 for label in ("scope", "ready-for-agent") for side in ("analysis", "core")}
+
+
+def test_the_workflows_route_every_kind_the_glue_knows():
+    for path in WORKFLOWS:
+        routed = set(re.findall(r"contains\(github\.event\.issue\.labels\.\*\.name, '([a-z]+)'\)", jobs(path)["claim"]["if"]))
+        assert routed == set(factory.KINDS), path.name
 
 
 @pytest.mark.parametrize("path", FORMS, ids=lambda path: path.name)
