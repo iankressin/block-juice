@@ -7,6 +7,7 @@ import os
 import shlex
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -167,6 +168,93 @@ def put_proof_step(tmp_path, patch):
     return code, (printed.splitlines() or [""])[-1]
 
 
+# A refactor that moves one source file, held by one proof test that exists on the base.
+SOURCE = "orchestration/pipeline/order.py"
+MOVED = "orchestration/pipeline/names/order.py"
+PROOF = "orchestration/tests/test_order.py"
+REFACTOR_SCOPE = f"""\
+slug: move-order
+kind: refactor
+summary: Move order.py into the names package.
+stays: The order ordered() puts names in.
+proof:
+  tests: [{PROOF}]
+files: [{SOURCE}, {MOVED}]
+tests_may_change: []
+contract_changes: []
+open_questions: []
+duplicates: []
+"""
+PROOF_TEXT = 'def test_names_sort_by_code_point():\n    assert sorted(["b", "B"]) == ["B", "b"]\n'
+# What the model does on the work runner after the move.
+REFACTOR_CHANGES = {
+    "move the source file": lambda repo: None,
+    "move the source file and edit the proof test": lambda repo: (repo / PROOF).write_text("def test_names_sort_by_code_point():\n    pass\n"),
+    "move the source file and make it executable": lambda repo: (repo / MOVED).chmod(0o755),
+}
+# uv as publish calls the glue: no project, no config, and the PyYAML that orchestration's uv.lock pins. This
+# interpreter runs it.
+PUBLISH_PYTHON = yaml.safe_load((REPO / ".github/workflows/factory-core-build.yml").read_text())["env"]["PYTHON_VERSION"]
+PYYAML = next(p["version"] for p in tomllib.loads((REPO / "orchestration/uv.lock").read_text())["package"] if p["name"] == "pyyaml")
+FAKE_PINNED_UV = """\
+#!/bin/sh
+if [ "$1 $2 $3 $4 $5 $6 $7 $8 $9" != "run --no-project --no-config --python {version} --with pyyaml=={pyyaml} python -I" ]; then
+  echo "fake uv: not the pinned call of the glue: $*" >&2
+  exit 9
+fi
+shift 9
+exec {python} -I "$@"
+"""
+
+
+def replay_refactor(tmp_path, change):
+    """Replays publish on a refactor ticket's build run, where the model made `change`. A scratch repo, whose
+    origin is its own path, holds the base: the source file and its passing proof test. The model's changes
+    are cut into changes.patch with the work job's own commands, rename detection on, and the checkout goes
+    back to the base. Then "Apply the model's changes" and "Check the shipped proof against the scope" run
+    there, with gh serving a refactor's scope comment. Returns the proof check's outputs, or `refused:` and
+    what the apply step's `forbidden` output says when that step exits 1."""
+    repo = tmp_path / "repo"
+    git = lambda *args: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=repo, check=True, capture_output=True, text=True, timeout=STEP_TIMEOUT_S).stdout
+    (repo / SOURCE).parent.mkdir(parents=True)
+    (repo / PROOF).parent.mkdir(parents=True)
+    (repo / SOURCE).write_text("def ordered(names):\n    return sorted(names)\n")
+    (repo / PROOF).write_text(PROOF_TEXT)
+    git("init", "--quiet", ".")
+    git("add", "-A")
+    git("commit", "--quiet", "-m", "base")
+    git("remote", "add", "origin", str(repo))
+    base = git("rev-parse", "HEAD").strip()
+
+    (repo / MOVED).parent.mkdir()
+    (repo / SOURCE).rename(repo / MOVED)
+    REFACTOR_CHANGES[change](repo)
+    runner = tmp_path / "runner"
+    (runner / "out").mkdir(parents=True)
+    git("add", "-A")
+    (runner / "out/changes.patch").write_text(git("diff", "--cached", "--binary"))
+    git("reset", "--quiet", "--hard", base)
+
+    body = factory.core_scope_comment("The move keeps every name.\n", REFACTOR_SCOPE, "", base, "refactor")
+    comment = {"user": {"login": BOT, "type": "Bot"}, "author_association": "NONE", "created_at": "2026-11-30T10:00:00Z", "body": body}
+    (repo / "gh-comments.json").write_text(json.dumps([[comment]]))
+    uv = repo / "bin/uv"
+    uv.parent.mkdir()
+    uv.write_text(FAKE_PINNED_UV.format(version=PUBLISH_PYTHON, pyyaml=PYYAML, python=shlex.quote(sys.executable)))
+    uv.chmod(0o755)
+    env = {
+        "RUNNER_TEMP": str(runner), "GITHUB_SHA": base, "GITHUB_WORKSPACE": str(repo), "GH_REPO": "owner/repo", "ISSUE": "12",
+        "PYTHON_VERSION": PUBLISH_PYTHON, "BRANCH": "factory/12-move-order", "BASE_SHA": base, "GLUE": str(REPO / ".github/factory"),
+        "GH_TOKEN": "token", "BOT": BOT, "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-replay",
+    }
+    code, outputs, printed = run_step("factory-core-build.yml", "publish", "Apply the model's changes", env, repo)
+    if code:
+        return f"refused: {outputs.get('forbidden', printed)}"
+    code, outputs, printed = run_step("factory-core-build.yml", "publish", "Check the shipped proof against the scope", env, repo)
+    assert code == 0, printed
+    return outputs
+
+
 @pytest.mark.parametrize("workflow, label", [("factory-core-scope.yml", "scope"), ("factory-core-build.yml", "ready-for-agent")])
 @pytest.mark.parametrize("kinds, outputs", [(["bug"], {"claimed": "true", "kind": "bug"}), (["refactor"], {"claimed": "true", "kind": "refactor"})])
 def test_claim_hands_the_tickets_kind_to_the_run(tmp_path, workflow, label, kinds, outputs):
@@ -217,3 +305,15 @@ def test_a_bugs_build_run_puts_its_test_on_the_branch(tmp_path):
 def test_a_refactors_build_run_puts_no_test_on_the_branch(tmp_path):
     # An empty proof.patch: git refuses to apply one, so the step must not try.
     assert put_proof_step(tmp_path, patch="") == (0, "the scope carries no test to put on the branch")
+
+
+@pytest.mark.parametrize(
+    ("change", "outputs"),
+    [
+        ("move the source file", {"guards": "none"}),
+        ("move the source file and edit the proof test", {"guards": "none", "status": "failed", "kind": "mismatch", "detail": f"the branch changes tests the scope does not list: {PROOF}"}),
+        ("move the source file and make it executable", "refused: a mode change"),
+    ],
+)
+def test_publish_checks_a_refactor_that_moves_a_file(tmp_path, change, outputs):
+    assert replay_refactor(tmp_path, change) == outputs

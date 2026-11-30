@@ -1,6 +1,6 @@
 # The factory
 
-How tickets become PRs without a human at the keyboard: an analysis ticket becomes a pipeline PR, and a bug ticket becomes a fix. The design is in [docs/adr/0001-software-factory.md](../adr/0001-software-factory.md), and [docs/adr/0002-core-tickets.md](../adr/0002-core-tickets.md) adds bug tickets. This page is the operating contract: the labels, the runs, and the files that cross between them.
+How tickets become PRs without a human at the keyboard: an analysis ticket becomes a pipeline PR, a bug ticket a fix, and a refactor ticket a change to the code's shape. The design is in [docs/adr/0001-software-factory.md](../adr/0001-software-factory.md), and [docs/adr/0002-core-tickets.md](../adr/0002-core-tickets.md) adds bug and refactor tickets. This page is the operating contract: the labels, the runs, and the files that cross between them.
 
 ## Labels
 
@@ -10,9 +10,10 @@ How tickets become PRs without a human at the keyboard: an analysis ticket becom
 | `ready-for-agent` | the repository owner, after reading the scope comment | a build run starts |
 | `ready-for-human` | a build run that failed, or a human | nothing. A human reads the ticket and the draft PR |
 | `bug` | the Bug form on filing, or the repository owner before `scope` | nothing by itself. It makes the ticket a bug ticket, so `scope` and `ready-for-agent` start the runs under [Bug tickets](#bug-tickets) |
+| `refactor` | the Refactor form on filing, or the repository owner before `scope` | nothing by itself. It makes the ticket a refactor ticket, so `scope` and `ready-for-agent` start the runs under [Refactor tickets](#refactor-tickets) |
 | `reference-mismatch` | a build run, on the PR | the `reference_match` check ran and the pipeline did not match within tolerance, or the reference the build shipped differs from the scope |
-| `not-verified` | a build run, on the PR | the answer holds no valid `reference_match` check: the `coverage` check failed because the eval window is not fully loaded, the upstream build failed, or `bj answer --eval` wrote no new answer (the PR then quotes bj's error), or `publish` could not check the shipped reference. The pipeline is unproven, not wrong. On a bug ticket's PR: no valid proof ran, so the fix is unproven |
-| `proof-failed` | a build run, on a bug ticket's PR | the scoped test does not pass on the branch, the test the build shipped differs from the scope, or the branch changes a test the scope does not list |
+| `not-verified` | a build run, on the PR | the answer holds no valid `reference_match` check: the `coverage` check failed because the eval window is not fully loaded, the upstream build failed, or `bj answer --eval` wrote no new answer (the PR then quotes bj's error), or `publish` could not check the shipped reference. The pipeline is unproven, not wrong. On a bug or refactor ticket's PR: no valid proof ran, so the change is unproven |
+| `proof-failed` | a build run, on a bug or refactor ticket's PR | a proof test does not pass on the branch, the test a bug's build shipped differs from the scope, or the branch changes a test the scope does not list |
 
 Only the repository owner's `scope` and `ready-for-agent` start a run. Anyone can file a ticket, which the form labels `needs-triage`, and the same labels from anyone else start nothing. A run reads the ticket's title and body as they were when the label went on, so after an edit, add the label again.
 
@@ -26,7 +27,9 @@ Never add `scope` or `ready-for-agent` from inside a run. A run that needs a hum
 
 **Build run.** Reads the latest scope comment. Checks out `factory/<issue>-<slug>`, resuming it when it exists. Drives the bj skill to build what the analysis needs, ships the reference as `answers/<slug>/reference.csv` and a `reference` key in `question.yaml`, loads the eval window only, and runs `bj answer <slug> --eval` as its eval loop, three fix attempts at most. The eval window is a day or a few thousand blocks whatever the ticket asks for, small enough to load through the public Portal in minutes; the ticket's full window runs on the operator's warehouse after the merge. A scan that does not shrink with the window, such as pool discovery from a token's first pool, is the exception the scope comment must call out. Opens or updates a draft PR. On a failed verdict the PR gets `reference-mismatch`, or `not-verified` when the answer holds no valid check, and the ticket gets `ready-for-human`. The run never merges and never marks the PR ready for review.
 
-Both run on GitHub Actions as the factory's GitHub App. The workflows are `.github/workflows/factory-scope.yml` and `factory-build.yml`; the prompts and glue are under `.github/factory/`. A ticket labelled `bug` goes to `factory-core-scope.yml` and `factory-core-build.yml` instead, so one label starts one run.
+Both run on GitHub Actions as the factory's GitHub App. The workflows are `.github/workflows/factory-scope.yml` and `factory-build.yml`; the prompts and glue are under `.github/factory/`. A ticket labelled `bug` or `refactor`, a core ticket, goes to `factory-core-scope.yml` and `factory-core-build.yml` instead, so one label starts one run.
+
+A core ticket carries exactly one kind label, `bug` or `refactor`. The kind picks the prompts and the proof. Each core run's `claim` job reads it from the ticket's labels. On a ticket that carries both, or neither by then, it removes the label that started the run, comments, adds `ready-for-human` and claims nothing. The scope comment must be of the ticket's kind too. A scope run posts no scope comment whose `kind` differs from the ticket's kind label: it hands the ticket to a human with the reason. A build run stops when the newest scope comment's `kind` differs from the label, since the ticket's label changed after its scope run: add `scope` to run one.
 
 ## The scope comment
 
@@ -80,6 +83,57 @@ The proof shows that the test went from failing to passing. It does not show tha
 
 `verify` keeps the model's turn away from the proof, since the model never touched that runner. It does not stop a patch written to cheat: the code of the base and of the patch runs there as the runner's own user, and could forge what the job reports. The diff a human reviews is the guard for that.
 
+## Refactor tickets
+
+A refactor ticket is a ticket labelled `refactor`. It asks to change the code's shape (where code lives, how it is split, what its parts are called) and to leave what the code does as it is. The Refactor form sets the label. On a ticket written by hand, add `refactor` first and `scope` after it.
+
+The human does what they do for a bug ticket. What differs is the proof. A bug's proof is a new test that fails on the base. A refactor's proof is up to four tests that exist on the base: the scope run names them, and they pass before the change and must pass after it.
+
+**Scope run.** Reads the ticket and the code. Lists the files the refactor touches and where each moves, picks the proof tests, and lists the old tests that must change because a path or a name moves. The workflow drops every change the model made and runs the proof tests on the base: each must pass. That check runs on the runner the model worked on, so the comment says who reports it, and the build run proves it again. Then it posts one scope comment. When no test holds the code, the change would alter what the code does, a proof test file would have to move, only dbt could show the change, or a proof test does not pass on the base, it posts what it found and the ticket gets `ready-for-human`. It writes nothing in the repo.
+
+**Build run.** Reads the latest scope comment and stops when it lists an open question. Checks out `factory/<issue>-<slug>`, resuming it when it exists. Changes the code's shape as the scope says, three fix attempts at most, and runs the checks of each layer it changed. Opens or updates a draft PR. On a failed proof the PR gets `proof-failed`, or `not-verified` when no valid proof ran, and the ticket gets `ready-for-human`. The run never merges and never marks the PR ready for review.
+
+### The scope comment of a refactor ticket
+
+It starts with the same marker, `<!-- factory:scope -->`, then prose for the human and the commit the tests passed on, then a fenced `yaml` block. It has no `diff` block, since the proof tests are on the base already. As for a bug, the prose may hold no HTML comment and no open code fence, and the comment must read back as the files that were checked.
+
+The `yaml` block carries these keys, and no `cause`:
+
+- `slug`: names the branch, `factory/<issue>-<slug>`.
+- `kind`: `refactor`.
+- `summary`: what moves where, in one sentence.
+- `stays`: what must stay the same, as text: the behaviour, the public names and the contract lines the proof tests hold.
+- `proof.tests`: the proof tests, 1 to 4 test files (`PROOF_TESTS_MAX`) that exist on the base, in the places a bug's proof test may sit.
+- `files`: the files the refactor touches, a moved file at its old path and its new one. A guide, not a fence.
+- `tests_may_change`: existing tests, test helpers or test settings that must change because a path or a name they use moves. A proof test may be one of them.
+- `contract_changes`: each `README.md` whose contract lines change. It may be empty.
+- `open_questions`: each a question only the human can answer. A build run starts with none.
+- `duplicates`: the numbers of near-duplicate tickets.
+
+To change the scope, edit the ticket or reply, then add `scope` again. The newest scope comment wins.
+
+### The proof of a refactor
+
+The verdict passes only when both hold:
+
+- **Each proof test passes on the branch's base and on the branch.** `verify` runs them as it runs a bug's test, with no patch on the base. A proof test keeps its path: the run takes the scope's paths both times. A refactor that must move or rename one of its proof test files is out of scope, so the scope run stops and says so.
+- **No existing test changes, apart from those in `tests_may_change`.** The rule is a bug's, helpers and settings files included. A refactor's proof test is an existing test like any other: the scope may list it when a path or a name it uses moves, and then the PR body names it among the guards. No file is compared byte for byte, since no patch made the tests.
+
+How each proof test must end on the base:
+
+| Kind | On the base each proof test must | Verdict when it does not |
+|---|---|---|
+| `bug` | fail | `not_run` |
+| `refactor` | pass | `not_run` |
+
+On the branch each must pass, for both kinds: a failed or missing file is `mismatch`, and one that could not run is `not_run`. `mismatch` puts `proof-failed` on the PR, and `not_run` puts `not-verified`. `publish`'s own check wins over what `verify` reported, as for a bug.
+
+A core ticket's build run may move a file. `publish` reads git's summary of what the patch staged with rename detection off, so a move reads as a delete and a create, each with its file mode, and gets the checks a new file gets. A move that also changes the file's mode is refused, as any mode change is.
+
+The proof shows that the code still passes the tests it passed before. It does not show that those tests hold what must stay the same: reading them in the scope comment is the human's part.
+
+Not built yet: a refactor that only dbt models or macros can show, the enhancement kind, and rows in `scores.py` for a core ticket's runs. No proof test can sit in the dbt project, so the scope run hands such a refactor to a human.
+
 ## What a human does
 
 1. File an Analysis ticket through the form, or read one someone else filed. Say why you want it and what counts. Add `scope`.
@@ -96,6 +150,14 @@ For a bug ticket:
 4. Review the draft PR: the fix, the proof row, and each guard the PR body names. To have the agent address review comments, comment on the ticket and add `ready-for-agent` again. To fix by hand, push to the branch, and leave the files in `proof.tests` as they are.
 5. Merge.
 
+For a refactor ticket:
+
+1. File it through the Refactor form, or read one someone else filed. Add `scope`.
+2. Read the scope comment. Check that each proof test does exercise the code that moves and holds what must stay the same. Check the reason for each test in `tests_may_change`, and each contract line that changes. Answer any open question on the ticket. Edit and relabel `scope` until it is right.
+3. Add `ready-for-agent`.
+4. Review the draft PR: the moves, the proof row, and each guard the PR body names. To have the agent address review comments, comment on the ticket and add `ready-for-agent` again. To fix by hand, push to the branch, and change no test the scope does not list.
+5. Merge.
+
 ## Secrets and setup
 
-Repository secrets: `FACTORY_APP_CLIENT_ID`, `FACTORY_APP_PRIVATE_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `DUNE_API_KEY`, `EVM_RPC_URL`, `PORTAL_API_KEY`, and `PORTAL_HOST` when the build run should read a Portal other than the public one. A bug ticket's runs use only the App's two secrets and `CLAUDE_CODE_OAUTH_TOKEN`, and need the `proof-failed` label to exist. The App is installed on this repo only, with issues, pull requests and contents read and write, and metadata read. `.github/factory/README.md` has the dry-run procedure.
+Repository secrets: `FACTORY_APP_CLIENT_ID`, `FACTORY_APP_PRIVATE_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `DUNE_API_KEY`, `EVM_RPC_URL`, `PORTAL_API_KEY`, and `PORTAL_HOST` when the build run should read a Portal other than the public one. A core ticket's runs use only the App's two secrets and `CLAUDE_CODE_OAUTH_TOKEN`, and need the `proof-failed` label to exist. The Refactor form needs the `refactor` label. The App is installed on this repo only, with issues, pull requests and contents read and write, and metadata read. `.github/factory/README.md` has the dry-run procedure.
