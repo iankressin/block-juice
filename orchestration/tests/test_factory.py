@@ -635,6 +635,15 @@ def test_a_core_scope_that_breaks_the_contract_names_what_is_wrong(scope, patch,
     assert factory.core_scope_errors(factory.load_yaml(scope, "scope.yaml"), patch) == [error]
 
 
+def test_a_bug_scope_lists_its_errors_in_the_order_of_its_keys():
+    # The scope run's hand-off quotes these lines to the ticket, in this order.
+    scope = CORE_SCOPE.replace("cause:", "why:").replace("files: [", "files: [../outside, ")
+    assert factory.core_scope_errors(factory.load_yaml(scope, "scope.yaml"), PROOF_PATCH) == [
+        "cause is missing",
+        "files must be a list of repo paths, maybe empty",
+    ]
+
+
 REFACTOR_SCOPE = f"""\
 slug: split-run-source
 kind: refactor

@@ -597,7 +597,13 @@ def core_scope_errors(scope: Any, proof_patch: str) -> list[str]:
     if errors:
         return errors
     kind = scope["kind"]
-    errors = shape_errors(scope, {**CORE_KEYS, **KIND_KEYS[kind]})
+    # A kind's own keys go after summary, where a bug's cause always sat, so a bug's errors keep their order.
+    keys = {}
+    for key, rule in CORE_KEYS.items():
+        keys[key] = rule
+        if key == "summary":
+            keys.update(KIND_KEYS[kind])
+    errors = shape_errors(scope, keys)
     if errors:
         return errors
     tests, may_change = scope["proof"]["tests"], scope["tests_may_change"]
