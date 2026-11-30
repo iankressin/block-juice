@@ -516,3 +516,412 @@ def test_scrub_and_leaks_treat_a_url_secret_by_its_host_too(tmp_path, monkeypatc
     (tmp_path / "list").write_bytes(f"{leak}\0".encode())
     assert factory.main(["leaks", str(tmp_path / "list"), "PORTAL_HOST"]) == 1
     assert "leak.sql" in capsys.readouterr().err
+
+
+# Core tickets: a bug's scope comment carries a failing test as a patch.
+
+PROOF_TEST = "ingestion/lib/src/sort.test.ts"
+CORE_SCOPE = f"""\
+slug: sources-json-order
+kind: bug
+summary: generate-sources orders names by locale, and the check of its output by code point.
+cause: ingestion/scripts/generate-sources-json.ts sorts with localeCompare.
+proof:
+  tests: [{PROOF_TEST}]
+files: [ingestion/scripts/generate-sources-json.ts]
+tests_may_change: []
+open_questions: []
+duplicates: []
+"""
+PROOF_PATCH = f"""\
+diff --git a/{PROOF_TEST} b/{PROOF_TEST}
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/{PROOF_TEST}
+@@ -0,0 +1,3 @@
++import test from "node:test";
++
++test("orders names by code point", () => {{}});
+"""
+CORE_PROSE = "The test fails: `B` sorts after `a`.\n"
+BASE = "f079c67a1b2c3d4e5f60718293a4b5c6d7e8f901"
+
+
+def core_scope_output(folder, scope=CORE_SCOPE, patch=PROOF_PATCH, prose=CORE_PROSE):
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "scope.yaml").write_text(scope)
+    (folder / "proof.patch").write_text(patch)
+    (folder / "comment.md").write_text(prose)
+    return folder
+
+
+def test_a_core_scope_comment_round_trips_into_the_files_the_build_run_reads(tmp_path, capsys):
+    assert factory.main(["core-comment", str(core_scope_output(tmp_path / "scope")), "--base", BASE]) == 0
+    body = capsys.readouterr().out
+    assert body.startswith(f"<!-- factory:scope -->\nThe test fails: `B` sorts after `a`.\n\nThe scope run's `work` job ran the test on `{BASE}` and reports that it fails there.")
+
+    comments = write_json(tmp_path / "comments.json", [[bot_comment(body)]])
+    assert factory.main(["core-extract", str(comments), BOT, str(tmp_path / "build")]) == 0
+    assert capsys.readouterr().out == "slug=sources-json-order\nkind=bug\nopen_questions=0\n"
+    assert (tmp_path / "build" / "scope.yaml").read_text() == CORE_SCOPE
+    assert (tmp_path / "build" / "proof.patch").read_text() == PROOF_PATCH
+
+
+def test_a_proof_that_ends_in_a_blank_context_line_keeps_it(tmp_path, capsys):
+    # git writes a blank context line as one space. A patch that lost it no longer applies.
+    test = "orchestration/tests/test_order.py"
+    patch = f"diff --git a/{test} b/{test}\nindex 1111111..2222222 100644\n--- a/{test}\n+++ b/{test}\n@@ -1,2 +1,5 @@\n import order\n \n+def test_order():\n+    assert order.names() == ['B', 'a']\n+\n \n"
+    folder = core_scope_output(tmp_path / "scope", scope=CORE_SCOPE.replace(PROOF_TEST, test), patch=patch)
+    assert factory.main(["core-comment", str(folder), "--base", BASE]) == 0
+    comments = write_json(tmp_path / "comments.json", [bot_comment(capsys.readouterr().out)])
+    assert factory.main(["core-extract", str(comments), BOT, str(tmp_path / "build")]) == 0
+    assert (tmp_path / "build" / "proof.patch").read_text() == patch
+
+
+def test_a_diff_block_in_the_prose_does_not_replace_the_proof(tmp_path, capsys):
+    prose = CORE_PROSE + "\nThe fix is likely:\n\n```diff\n-a.localeCompare(b)\n+a < b\n```\n"
+    comments = write_json(tmp_path / "comments.json", [bot_comment(factory.core_scope_comment(prose, CORE_SCOPE, PROOF_PATCH, BASE))])
+    assert factory.main(["core-extract", str(comments), BOT, str(tmp_path / "build")]) == 0
+    assert (tmp_path / "build" / "proof.patch").read_text() == PROOF_PATCH
+
+
+def test_each_build_run_reads_only_its_own_kind_of_scope_comment(tmp_path, capsys):
+    analysis = write_json(tmp_path / "analysis.json", [bot_comment(factory.scope_comment(PROSE, SCOPE, REFERENCE))])
+    core = write_json(tmp_path / "core.json", [bot_comment(factory.core_scope_comment(CORE_PROSE, CORE_SCOPE, PROOF_PATCH, BASE))])
+    assert factory.main(["core-extract", str(analysis), BOT, str(tmp_path / "a")]) == 1
+    assert capsys.readouterr().err == "factory.py core-extract: the scope comment has no diff block\n"
+    assert factory.main(["extract", str(core), BOT, str(tmp_path / "b")]) == 1
+    assert capsys.readouterr().err == "factory.py extract: the scope comment has no csv block\n"
+
+
+def test_a_scope_with_open_questions_says_how_many(tmp_path, capsys):
+    scope = CORE_SCOPE.replace("open_questions: []", "open_questions:\n  - Should names compare without case?")
+    comments = write_json(tmp_path / "comments.json", [bot_comment(factory.core_scope_comment(CORE_PROSE, scope, PROOF_PATCH, BASE))])
+    assert factory.main(["core-extract", str(comments), BOT, str(tmp_path / "build")]) == 0
+    assert capsys.readouterr().out.endswith("open_questions=1\n")
+
+
+FIX = "ingestion/scripts/generate-sources-json.ts"
+WANT_TESTS = "proof.tests must be a list of 1 to 4 test files: *.test.ts under ingestion/lib/src, or directly in ingestion/sources/<package>/src, or orchestration/tests/test_*.py"
+DELETING_PATCH = f"diff --git a/{PROOF_TEST} b/{PROOF_TEST}\ndeleted file mode 100644\nindex 1111111..0000000\n--- a/{PROOF_TEST}\n+++ /dev/null\n@@ -1 +0,0 @@\n-test\n"
+# git applies a section like this one, though no `diff --git` line announces it.
+PLAIN_SECTION = "--- a/orchestration/pipeline/m.py\n+++ b/orchestration/pipeline/m.py\n@@ -1 +1 @@\n-good\n+bad\n"
+
+
+@pytest.mark.parametrize(
+    ("scope", "patch", "error"),
+    [
+        (CORE_SCOPE.replace("kind: bug", "kind: chore"), PROOF_PATCH, "kind must be bug"),
+        (CORE_SCOPE.replace("cause:", "why:"), PROOF_PATCH, "cause is missing"),
+        (CORE_SCOPE.replace(f"[{PROOF_TEST}]", "[]"), PROOF_PATCH, "proof.tests must be a list of 1 to 4 test files: *.test.ts under ingestion/lib/src, or directly in ingestion/sources/<package>/src, or orchestration/tests/test_*.py"),
+        (CORE_SCOPE.replace(PROOF_TEST, "ingestion/sources/evm-erc20-transfers/src/deep/sort.test.ts"), PROOF_PATCH, "proof.tests must be a list of 1 to 4 test files: *.test.ts under ingestion/lib/src, or directly in ingestion/sources/<package>/src, or orchestration/tests/test_*.py"),
+        (CORE_SCOPE.replace(PROOF_TEST, "ingestion/lib/src/../../x.test.ts"), PROOF_PATCH, "proof.tests must be a list of 1 to 4 test files: *.test.ts under ingestion/lib/src, or directly in ingestion/sources/<package>/src, or orchestration/tests/test_*.py"),
+        (CORE_SCOPE.replace(f"[{PROOF_TEST}]", f"[{PROOF_TEST}, {PROOF_TEST}]"), PROOF_PATCH, "proof.tests names a file twice"),
+        (CORE_SCOPE.replace("tests_may_change: []", f"tests_may_change: [{FIX}]"), PROOF_PATCH, f"tests_may_change names files that are neither tests nor test settings: {FIX}"),
+        (CORE_SCOPE.replace(f"[{PROOF_TEST}]", "[" + ", ".join(f"ingestion/lib/src/t{n}.test.ts" for n in range(5)) + "]"), PROOF_PATCH, WANT_TESTS),
+        (CORE_SCOPE.replace("tests_may_change: []", f"tests_may_change: [{PROOF_TEST}]"), PROOF_PATCH, f"tests_may_change names a proof test, which a build run never edits: {PROOF_TEST}"),
+        (CORE_SCOPE.replace("files: [", "files: [../outside, "), PROOF_PATCH, "files must be a list of repo paths, maybe empty"),
+        (CORE_SCOPE, "", "proof.patch is empty"),
+        (CORE_SCOPE, PROOF_PATCH.replace("new file mode 100644", "new file mode 100755"), "proof.patch holds an executable file"),
+        (CORE_SCOPE, DELETING_PATCH, "proof.patch deletes, renames or copies a file"),
+        (CORE_SCOPE, PROOF_PATCH + PLAIN_SECTION, "proof.patch changes files proof.tests does not name: orchestration/pipeline/m.py"),
+        (CORE_SCOPE, "not a patch\n", 'git cannot read proof.patch: error: No valid patches in input (allow with "--allow-empty")'),
+        (CORE_SCOPE, PROOF_PATCH.replace('"node:test";', '"node:test";\r'), "proof.patch holds a carriage return"),
+    ],
+)
+def test_a_core_scope_that_breaks_the_contract_names_what_is_wrong(scope, patch, error):
+    assert factory.core_scope_errors(factory.load_yaml(scope, "scope.yaml"), patch) == [error]
+
+
+def test_a_proof_that_carries_the_fix_posts_no_comment(tmp_path, capsys):
+    fix = f"diff --git a/{FIX} b/{FIX}\nindex 1111111..2222222 100644\n--- a/{FIX}\n+++ b/{FIX}\n@@ -1 +1 @@\n-a.localeCompare(b)\n+a < b\n"
+    assert factory.main(["core-comment", str(core_scope_output(tmp_path, patch=PROOF_PATCH + fix)), "--base", BASE]) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == f"factory.py core-comment: the scope breaks the contract:\n- proof.patch changes files proof.tests does not name: {FIX}\n"
+
+
+def test_a_scope_comment_too_long_for_github_posts_nothing(tmp_path, capsys):
+    folder = core_scope_output(tmp_path, prose="x" * factory.COMMENT_MAX_CHARS)
+    assert factory.main(["core-comment", str(folder), "--base", BASE]) == 1
+    assert "one comment holds 60000" in capsys.readouterr().err
+
+
+def test_core_tests_lists_the_proofs_files_before_the_patch_exists(tmp_path, capsys):
+    scope = tmp_path / "scope.yaml"
+    scope.write_text(CORE_SCOPE)
+    assert factory.main(["core-tests", str(scope)]) == 0
+    assert capsys.readouterr().out == f"{PROOF_TEST}\n"
+    scope.write_text(CORE_SCOPE.replace(PROOF_TEST, "$(id).test.ts"))
+    assert factory.main(["core-tests", str(scope)]) == 1
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    ("test", "command", "folder"),
+    [
+        ("ingestion/lib/src/warehouse/load.test.ts", ["pnpm", "exec", "tsx", "--test", "src/warehouse/load.test.ts"], "ingestion/lib"),
+        ("ingestion/sources/evm-erc20-transfers/src/source.test.ts", ["pnpm", "exec", "tsx", "--test", "src/source.test.ts"], "ingestion/sources/evm-erc20-transfers"),
+        ("orchestration/tests/test_sources_json.py", ["uv", "run", "--project", "orchestration", "pytest", "orchestration/tests/test_sources_json.py"], "."),
+    ],
+)
+def test_a_proof_test_runs_as_one_file_from_its_own_package(test, command, folder):
+    assert factory.proof_command(test) == (command, folder)
+
+
+class FakeProcess:
+    pid = 4242
+
+    def __init__(self, code):
+        self.code = code
+
+    def wait(self, timeout=None):
+        if self.code is None and timeout is not None:
+            raise factory.subprocess.TimeoutExpired("test", timeout)
+        return self.code
+
+
+def test_proof_run_says_how_each_test_file_ended_and_ends_each_ones_processes(tmp_path, monkeypatch):
+    tests = [f"ingestion/lib/src/{name}.test.ts" for name in "abc"] + [f"orchestration/tests/test_{name}.py" for name in ("d", "e", "f", "gone")]
+    for test in tests[:6]:
+        (tmp_path / test).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / test).write_text("")
+    # pytest exits 2 when it cannot collect a file and 5 when it collects no test: neither is a failed test.
+    codes = dict(zip(tests, [0, 1, None, 1, 2, 5]))
+    started, killed = [], []
+
+    def popen(command, cwd, stdout, env, start_new_session):
+        test = next(name for name in tests if name.endswith(command[-1]))
+        started.append((command[-1], cwd.relative_to(tmp_path).as_posix(), start_new_session, sorted(set(env) & {"GITHUB_OUTPUT", "GH_TOKEN", "KEPT"})))
+        return FakeProcess(codes[test])
+
+    for name in ("GITHUB_OUTPUT", "GH_TOKEN", "KEPT"):
+        monkeypatch.setenv(name, "x")
+    monkeypatch.setattr(factory.subprocess, "Popen", popen)
+    monkeypatch.setattr(factory.os, "killpg", lambda pid, sig: killed.append(pid))
+    assert factory.proof_run(tmp_path, tests) == dict(zip(tests, ["passed", "failed", "timeout", "failed", "error", "error", "missing"]))
+    assert started[0] == ("src/a.test.ts", "ingestion/lib", True, ["KEPT"])
+    assert started[3] == ("orchestration/tests/test_d.py", ".", True, ["KEPT"])
+    assert killed == [4242] * 6
+
+
+def test_a_typescript_test_that_exits_with_any_error_counts_as_failed():
+    assert [factory.ended("ingestion/lib/src/a.test.ts", code) for code in (0, 1, 2)] == ["passed", "failed", "failed"]
+
+
+def results_file(path, results):
+    path.write_text("".join(f"{test}\t{result}\n" for test, result in results.items()))
+    return path
+
+
+@pytest.mark.parametrize(
+    ("red", "green", "output"),
+    [
+        ({PROOF_TEST: "failed"}, {PROOF_TEST: "passed"}, "status=passed\nkind=passed\ndetail=1 scoped test file(s) fail on the base and pass on the branch\n"),
+        ({PROOF_TEST: "passed"}, {PROOF_TEST: "passed"}, f"status=failed\nkind=not_run\ndetail=the scoped test must fail on the base, but {PROOF_TEST} passed\n"),
+        ({PROOF_TEST: "timeout"}, {PROOF_TEST: "passed"}, f"status=failed\nkind=not_run\ndetail=the scoped test must fail on the base, but {PROOF_TEST} ran past 300 s\n"),
+        ({PROOF_TEST: "error"}, {PROOF_TEST: "passed"}, f"status=failed\nkind=not_run\ndetail=the scoped test must fail on the base, but {PROOF_TEST} could not run\n"),
+        ({}, {PROOF_TEST: "passed"}, f"status=failed\nkind=not_run\ndetail=the scoped test must fail on the base, but {PROOF_TEST} did not run\n"),
+        ({PROOF_TEST: "failed"}, {PROOF_TEST: "failed"}, f"status=failed\nkind=mismatch\ndetail=the scoped test must pass on the branch, but {PROOF_TEST} failed\n"),
+        ({PROOF_TEST: "failed"}, {PROOF_TEST: "missing"}, f"status=failed\nkind=mismatch\ndetail=the scoped test must pass on the branch, but {PROOF_TEST} is missing\n"),
+        ({PROOF_TEST: "failed"}, {}, f"status=failed\nkind=not_run\ndetail=the scoped test could not run on the branch: {PROOF_TEST} did not run\n"),
+        ({PROOF_TEST: "failed"}, {PROOF_TEST: "error"}, f"status=failed\nkind=not_run\ndetail=the scoped test could not run on the branch: {PROOF_TEST} could not run\n"),
+        ({PROOF_TEST: "failed"}, {PROOF_TEST: "timeout"}, f"status=failed\nkind=not_run\ndetail=the scoped test could not run on the branch: {PROOF_TEST} ran past 300 s\n"),
+        ({PROOF_TEST: "failed"}, None, "status=passed\nkind=passed\ndetail=1 scoped test file(s) fail on the base\n"),
+        ({PROOF_TEST: "passed"}, None, f"status=failed\nkind=not_run\ndetail=the scoped test must fail on the base, but {PROOF_TEST} passed\n"),
+    ],
+)
+def test_the_proof_passes_only_when_the_scoped_test_fails_on_the_base_and_passes_on_the_branch(tmp_path, capsys, red, green, output):
+    scope = core_scope_output(tmp_path / "scope")
+    argv = ["proof-verdict", str(scope), str(results_file(tmp_path / "red.tsv", red))]
+    if green is not None:
+        argv.append(str(results_file(tmp_path / "green.tsv", green)))
+    assert factory.main(argv) == 0
+    assert capsys.readouterr().out == output
+
+
+OLD_TEST = "ingestion/lib/src/source.test.ts"
+SCOPED_TEST = 'test("orders names by code point", () => {});\n'
+
+
+def proof_check(tmp_path, capsys, shipped_test=SCOPED_TEST, changes=(), scope=CORE_SCOPE):
+    scope_dir = core_scope_output(tmp_path / "scope", scope=scope)
+    for tree, text in (("scoped", SCOPED_TEST), ("shipped", shipped_test)):
+        (tmp_path / tree / PROOF_TEST).parent.mkdir(parents=True, exist_ok=True)
+        if text is not None:
+            (tmp_path / tree / PROOF_TEST).write_text(text)
+    listed = tmp_path / "changes"
+    listed.write_bytes(b"".join(f"{status}\0{path}\0".encode() for status, path in changes))
+    code = factory.main(["proof-check", str(scope_dir), str(tmp_path / "scoped"), str(tmp_path / "shipped"), str(listed)])
+    return code, capsys.readouterr().out
+
+
+def test_a_proof_shipped_as_scoped_leaves_the_verdict_to_the_tests(tmp_path, capsys):
+    changes = [("M", PROOF_TEST), ("M", FIX), ("A", "ingestion/lib/src/more.test.ts")]
+    assert proof_check(tmp_path, capsys, changes=changes) == (0, "guards=none\n")
+
+
+@pytest.mark.parametrize(
+    ("shipped_test", "detail"),
+    [
+        (SCOPED_TEST.replace("test(", "test.skip("), f"{PROOF_TEST} differs from the scoped test"),
+        (SCOPED_TEST + "\n", f"{PROOF_TEST} differs from the scoped test"),
+        (None, f"{PROOF_TEST} is missing"),
+    ],
+)
+def test_a_scoped_test_the_build_changed_is_a_mismatch(tmp_path, capsys, shipped_test, detail):
+    assert proof_check(tmp_path, capsys, shipped_test=shipped_test) == (0, f"guards=none\nstatus=failed\nkind=mismatch\ndetail={detail}\n")
+
+
+@pytest.mark.parametrize("status", ["M", "D"])
+def test_an_existing_test_the_scope_does_not_list_must_not_change(tmp_path, capsys, status):
+    code, out = proof_check(tmp_path, capsys, changes=[(status, OLD_TEST), ("M", "orchestration/tests/conftest.py")])
+    assert code == 0
+    assert out == f"guards=none\nstatus=failed\nkind=mismatch\ndetail=the branch changes tests the scope does not list: {OLD_TEST}, orchestration/tests/conftest.py\n"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        ("A", "orchestration/pytest.ini"),
+        ("A", "orchestration/conftest.py"),
+        ("A", "ingestion/.npmrc"),
+        ("A", "orchestration/tests/pyproject.toml"),
+        ("A", "pyproject.toml"),
+        ("A", "orchestration/pipeline/pyproject.toml"),
+        ("A", "orchestration/pytest.toml"),
+        ("A", "orchestration/tests/pipeline.py"),
+        ("A", "orchestration/tests/data/rows.json"),
+        ("M", "ingestion/lib/src/warehouse/pglite.fixture.ts"),
+        ("D", "transformation/tests/assert_positive.sql"),
+    ],
+)
+def test_test_settings_and_helpers_the_scope_does_not_list_must_not_change_even_by_a_new_file(tmp_path, capsys, change):
+    code, out = proof_check(tmp_path, capsys, changes=[change])
+    assert code == 0
+    assert out == f"guards=none\nstatus=failed\nkind=mismatch\ndetail=the branch changes tests the scope does not list: {change[1]}\n"
+
+
+def test_the_guards_a_branch_touches_with_leave_are_named_for_the_reviewer(tmp_path, capsys):
+    scope = CORE_SCOPE.replace("tests_may_change: []", f"tests_may_change: [{OLD_TEST}, orchestration/conftest.py]")
+    changes = [
+        ("M", OLD_TEST),
+        ("A", "orchestration/conftest.py"),
+        ("M", "transformation/planted_bugs.py"),
+        ("M", "ingestion/CLAUDE.md"),
+        ("D", ".claude/skills/blockjuice/SKILL.md"),
+        ("M", "ingestion/lib/package.json"),
+        ("M", "ingestion/tsconfig.base.json"),
+        ("A", "docs/CLAUDE.md"),
+        ("M", "transformation/models/marts/dex/_dex__models.yml"),
+        ("M", "ingestion/lib/src/source.ts"),
+        ("A", "ingestion/lib/src/more.test.ts"),
+        ("A", "ingestion/lib/src/more.fixture.ts"),
+        ("A", "orchestration/tests/test_more.py"),
+        ("A", "transformation/tests/assert_more.sql"),
+    ]
+    code, out = proof_check(tmp_path, capsys, changes=changes, scope=scope)
+    assert code == 0
+    assert out == (
+        "guards=.claude/skills/blockjuice/SKILL.md, docs/CLAUDE.md, ingestion/CLAUDE.md, ingestion/lib/package.json, "
+        f"{OLD_TEST}, ingestion/tsconfig.base.json, orchestration/conftest.py, transformation/models/marts/dex/_dex__models.yml, "
+        "transformation/planted_bugs.py\n"
+    )
+
+
+# The prose is the model's. It must not change what a build run reads, or what the human sees.
+
+# Fences in balance, so nothing looks open: the csv line inside the four-tick block still starts a block for
+# a reader that goes by lines, and that block runs on through the real yaml block to its closing fence.
+SWALLOW = "````text\n```csv\n```x\n````\n"
+
+
+def test_prose_that_would_swap_the_scope_a_build_run_reads_posts_no_comment(tmp_path, capsys):
+    swapped = CORE_SCOPE.replace("tests_may_change: []", "tests_may_change: [orchestration/tests/conftest.py]")
+    prose = f"{CORE_PROSE}\n```yaml\n{swapped}```\n\n{SWALLOW}"
+    blocks = factory.scope_blocks(factory.core_scope_comment(prose, CORE_SCOPE, PROOF_PATCH, BASE), "diff")
+    assert blocks[0] == swapped, "this prose no longer swaps the yaml block, so the test proves nothing"
+    assert factory.main(["core-comment", str(core_scope_output(tmp_path, prose=prose)), "--base", BASE]) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "no longer read back as the files that were checked" in err
+
+
+def test_prose_that_would_swap_an_analysis_scope_posts_no_comment(tmp_path, capsys):
+    swapped = SCOPE.replace("value: 0", "value: 1000000")
+    prose = f"{PROSE}\n```yaml\n{swapped}```\n\n````text\n```diff\n```x\n````\n"
+    assert factory.scope_blocks(factory.scope_comment(prose, SCOPE, REFERENCE))[0] == swapped, "this prose no longer swaps the yaml block, so the test proves nothing"
+    assert factory.main(["comment", str(scope_run_output(tmp_path, prose=prose))]) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "no longer read back as the files that were checked" in err
+
+
+def test_reads_back_refuses_a_comment_whose_blocks_differ_from_the_checked_files():
+    comment = factory.core_scope_comment(CORE_PROSE, CORE_SCOPE, PROOF_PATCH, BASE)
+    factory.reads_back(comment, "diff", CORE_SCOPE, PROOF_PATCH)
+    with pytest.raises(factory.Invalid):
+        factory.reads_back(comment, "diff", CORE_SCOPE.replace("tests_may_change: []", "tests_may_change: [orchestration/tests/conftest.py]"), PROOF_PATCH)
+    with pytest.raises(factory.Invalid):
+        factory.reads_back(comment.replace("orders names", "skips names"), "diff", CORE_SCOPE, PROOF_PATCH)
+    with pytest.raises(factory.Invalid):
+        factory.reads_back(factory.scope_comment(PROSE, SCOPE, REFERENCE), "diff", CORE_SCOPE, PROOF_PATCH)
+
+
+@pytest.mark.parametrize(
+    ("prose", "error"),
+    [
+        (CORE_PROSE + "\n<!-- the rest is hidden\n", "holds an HTML comment, which could hide the test from the reader"),
+        (CORE_PROSE + "\n```\nAssertionError: B != a\n", "leaves a code fence open"),
+        (CORE_PROSE + "\n~~~\nAssertionError: B != a\n", "leaves a code fence open"),
+        (CORE_PROSE + "\n````text\nAssertionError: B != a\n```\n", "leaves a code fence open"),
+        (CORE_PROSE + "\n```\nAssertionError: B != a\n~~~\n", "leaves a code fence open"),
+        (CORE_PROSE + "\n```\nAssertionError: B != a\n``` not a close\n", "leaves a code fence open"),
+    ],
+)
+def test_prose_that_could_hide_the_test_from_the_reader_posts_no_comment(tmp_path, capsys, prose, error):
+    assert factory.main(["core-comment", str(core_scope_output(tmp_path, prose=prose)), "--base", BASE]) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert error in err
+
+
+def test_a_mixed_proof_is_a_mismatch_when_one_file_fails_on_the_branch_whatever_the_other_did(tmp_path, capsys):
+    other = "orchestration/tests/test_order.py"
+    patch = PROOF_PATCH + f"diff --git a/{other} b/{other}\nnew file mode 100644\n--- /dev/null\n+++ b/{other}\n@@ -0,0 +1 @@\n+def test_order(): pass\n"
+    scope = core_scope_output(tmp_path / "scope", scope=CORE_SCOPE.replace(f"[{PROOF_TEST}]", f"[{PROOF_TEST}, {other}]"), patch=patch)
+    red = results_file(tmp_path / "red.tsv", {PROOF_TEST: "failed", other: "failed"})
+    green = results_file(tmp_path / "green.tsv", {PROOF_TEST: "error", other: "failed"})
+    assert factory.main(["proof-verdict", str(scope), str(red), str(green)]) == 0
+    assert capsys.readouterr().out == f"status=failed\nkind=mismatch\ndetail=the scoped test must pass on the branch, but {other} failed\n"
+
+
+def test_git_lists_a_patchs_files_the_same_from_any_folder(monkeypatch):
+    # Inside a repository git lists only the files under the folder it runs in, and CI runs these tests from orchestration/.
+    monkeypatch.chdir(Path(__file__).resolve().parent)
+    assert factory.patch_paths(PROOF_PATCH + PLAIN_SECTION) == [PROOF_TEST, "orchestration/pipeline/m.py"]
+
+
+@pytest.mark.parametrize(
+    ("text", "left_open"),
+    [
+        ("```\nx\n```\n", False),
+        ("````text\n```\nx\n````\n", False),
+        ("````text\nx\n```\n", True),
+        ("~~~\nx\n~~~~\n", False),
+        ("Use ```inline``` code.\n", False),
+        ("    ```\n", False),
+        ("```\n", True),
+    ],
+)
+def test_a_fence_is_open_until_a_line_of_its_own_kind_and_length_closes_it(text, left_open):
+    assert factory.open_fence(text) is left_open
+
+
+def test_prose_may_quote_the_failure_in_a_closed_fence(tmp_path, capsys):
+    prose = CORE_PROSE + "\n```\nAssertionError: B != a\n```\n"
+    assert factory.main(["core-comment", str(core_scope_output(tmp_path, prose=prose)), "--base", BASE]) == 0
+    comments = write_json(tmp_path / "comments.json", [bot_comment(capsys.readouterr().out)])
+    assert factory.main(["core-extract", str(comments), BOT, str(tmp_path / "build")]) == 0
+    assert (tmp_path / "build" / "proof.patch").read_text() == PROOF_PATCH

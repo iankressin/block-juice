@@ -1,0 +1,802 @@
+# The factory's build run for a core ticket (docs/agents/factory.md). The owner's `ready-for-agent` label starts
+# it on a ticket labelled `bug`. Four jobs, so the model never shares a machine with a token that can write.
+# `claim` removes the label with the App's token. `work`, with read-only access, reads the newest scope comment,
+# checks out factory/<issue>-<slug>, puts the scoped test on it, has the model fix the bug, runs the repo's
+# checks and saves the model's changes as a patch. `verify`, on a fresh runner with no token that can write,
+# runs the proof: the scoped test on the branch's base and on the branch. `publish`, on another fresh runner,
+# checks the shipped test against the scope, commits the patch, pushes it and opens or updates a draft PR with
+# the App's token.
+name: Factory core build
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+env:
+  FACTORY_MODEL: claude-opus-5-5
+  FACTORY_MAX_TURNS: "200"
+  NODE_VERSION: "24"
+  PYTHON_VERSION: "3.13"
+  GH_REPO: ${{ github.repository }}
+  ISSUE: ${{ github.event.issue.number }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  # The run's first write. A run that finds the label gone does nothing else. Only the repository owner's label
+  # starts a run: anyone can file an issue, and the labels an issue form applies count as the filer's. A ticket
+  # without the `bug` label is an analysis ticket, which factory-build.yml takes.
+  claim:
+    if: github.event.label.name == 'ready-for-agent' && github.event.sender.login == github.repository_owner && contains(github.event.issue.labels.*.name, 'bug')
+    # On each job, not the workflow, so a run for any other label never joins the queue and bumps a waiting job.
+    concurrency:
+      group: factory-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      claimed: ${{ steps.claim.outputs.claimed }}
+      bot: ${{ steps.app.outputs.app-slug }}[bot]
+    steps:
+      - name: Create the App token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.FACTORY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+          permission-issues: write
+          permission-metadata: read
+
+      - name: Claim the ticket
+        id: claim
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          labels=$(gh issue view "$ISSUE" --json labels --jq '.labels[].name')
+          if ! grep -qx ready-for-agent <<<"$labels"; then
+            echo "already claimed"
+            exit 0
+          fi
+          remove=ready-for-agent
+          if grep -qx ready-for-human <<<"$labels"; then remove="$remove,ready-for-human"; fi
+          gh issue edit "$ISSUE" --remove-label "$remove"
+          echo "claimed=true" >> "$GITHUB_OUTPUT"
+
+  # The model's job. GITHUB_TOKEN only reads here, and claude-code-action puts it in the checkout's git config.
+  # The model can rewrite anything on this runner, $GITHUB_ENV and $GITHUB_PATH too, so the steps after it take
+  # the run's own values from step outputs set before it, and the later jobs take only job outputs and an
+  # artifact. No step here says whether the fix is right: verify and publish do.
+  work:
+    needs: claim
+    if: needs.claim.outputs.claimed == 'true'
+    concurrency:
+      group: factory-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    services:
+      warehouse:
+        image: postgres:16
+        env:
+          POSTGRES_USER: elt
+          POSTGRES_PASSWORD: elt
+          POSTGRES_DB: warehouse
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U elt -d warehouse"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    outputs:
+      scoped: ${{ steps.scope.outputs.scoped }}
+      slug: ${{ steps.scope.outputs.slug }}
+      branch: ${{ steps.scope.outputs.branch }}
+      base_sha: ${{ steps.branch.outputs.base_sha }}
+      proof_applies: ${{ steps.proof.outputs.applies }}
+      leaked: ${{ steps.transcript.outputs.leaked }}
+      typecheck: ${{ steps.typecheck.outcome }}
+      package_tests: ${{ steps.package_tests.outcome }}
+      dbt_parse: ${{ steps.dbt_parse.outcome }}
+      pytest: ${{ steps.pytest.outcome }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The glue runs from the default branch even after the checkout moves to a branch made from an older one.
+      - name: Keep the default branch's glue
+        id: glue
+        run: |
+          cp -R .github/factory "$RUNNER_TEMP/factory"
+          echo "dir=$RUNNER_TEMP/factory" >> "$GITHUB_OUTPUT"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: orchestration/uv.lock
+
+      - name: Install Python packages
+        run: uv sync --locked
+        working-directory: orchestration
+
+      # scoped=false tells publish the ticket has no valid scope comment, and scoped=open that the comment still
+      # lists a question for the human, as against a step that failed earlier. A build run settles no question
+      # the scope left open.
+      - name: Read the scope comment
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOT: ${{ needs.claim.outputs.bot }}
+          FACTORY: ${{ steps.glue.outputs.dir }}
+        run: |
+          raw="$RUNNER_TEMP/raw"
+          mkdir -p "$raw" .factory
+          # The issue as it was when the owner added the label, so an edit after the label waits for the next one.
+          jq .issue "$GITHUB_EVENT_PATH" > "$raw/issue.json"
+          gh api --paginate --slurp "repos/$GH_REPO/issues/$ISSUE/comments" > "$raw/comments.json"
+          if ! uv run --project orchestration python "$FACTORY/factory.py" core-extract "$raw/comments.json" "$BOT" "$RUNNER_TEMP/scope" > "$RUNNER_TEMP/scope.out"; then
+            echo "scoped=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          if [ "$(sed -n 's/^open_questions=//p' "$RUNNER_TEMP/scope.out")" != 0 ]; then
+            echo "scoped=open" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          cp "$RUNNER_TEMP/scope/scope.yaml" "$RUNNER_TEMP/scope/proof.patch" .factory/
+          slug=$(sed -n 's/^slug=//p' "$RUNNER_TEMP/scope.out")
+          {
+            echo "scoped=true"
+            echo "slug=$slug"
+            echo "branch=factory/$ISSUE-$slug"
+          } >> "$GITHUB_OUTPUT"
+
+      # base_sha is the commit publish applies the model's patch to. The git config is saved for the step that
+      # makes the patch.
+      - name: Check out the ticket's branch
+        id: branch
+        env:
+          BRANCH: ${{ steps.scope.outputs.branch }}
+        run: |
+          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null; then
+            git fetch --depth 1 origin "$BRANCH"
+            git checkout -B "$BRANCH" FETCH_HEAD
+          else
+            git checkout -b "$BRANCH"
+          fi
+          echo "base_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          cp .git/config "$RUNNER_TEMP/git-config"
+
+      # A branch an earlier run built already holds the test. A test that fits neither way means the branch or
+      # the test changed since the scope run, which a human must sort out.
+      - name: Put the scoped test on the branch
+        id: proof
+        run: |
+          patch="$RUNNER_TEMP/scope/proof.patch"
+          if git apply --reverse --check "$patch" 2> /dev/null; then
+            echo "the branch already holds the scoped test"
+          elif git apply --check "$patch"; then
+            git apply "$patch"
+          else
+            echo "applies=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Write the ticket and its review
+        id: review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.scope.outputs.branch }}
+          BASE: ${{ github.event.repository.default_branch }}
+          FACTORY: ${{ steps.glue.outputs.dir }}
+        run: |
+          raw="$RUNNER_TEMP/raw"
+          # This repo's own PR from the branch into the default branch: a pull request from a fork can carry the
+          # same branch name, and so can one into another branch.
+          pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
+          if [ -n "$pr" ]; then
+            gh api "repos/$GH_REPO/pulls/$pr" > "$raw/pull.json"
+            gh api --paginate --slurp "repos/$GH_REPO/pulls/$pr/reviews" > "$raw/reviews.json"
+            gh api --paginate --slurp "repos/$GH_REPO/pulls/$pr/comments" > "$raw/review_comments.json"
+            gh api --paginate --slurp "repos/$GH_REPO/issues/$pr/comments" > "$raw/pull_comments.json"
+          fi
+          uv run --project orchestration python "$FACTORY/factory.py" ticket "$raw" > .factory/issue.md
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ingestion/package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: ingestion/pnpm-lock.yaml
+
+      # As CI does: the example values point at the Postgres service above. psql reads the same settings.
+      - name: Load .env.example into the environment
+        run: |
+          grep -E '^[A-Z_]+=' .env.example >> "$GITHUB_ENV"
+          sed -nE 's/^WAREHOUSE_(HOST|PORT|USER|PASSWORD)=/PG\1=/p; s/^WAREHOUSE_DB=/PGDATABASE=/p' .env.example >> "$GITHUB_ENV"
+
+      - name: Set up the checkout and the run log
+        run: |
+          uv run --project orchestration bj install
+          psql -v ON_ERROR_STOP=1 -q -f infra/postgres/ops.sql
+
+      - name: Read the prompt
+        id: prompt
+        env:
+          FACTORY: ${{ steps.glue.outputs.dir }}
+          SLUG: ${{ steps.scope.outputs.slug }}
+          BRANCH: ${{ steps.scope.outputs.branch }}
+          PR: ${{ steps.review.outputs.pr }}
+        run: |
+          {
+            echo "text<<FACTORY_PROMPT_END"
+            cat "$FACTORY/core-build.md"
+            echo
+            echo "## This run"
+            echo
+            echo "- Ticket: #$ISSUE"
+            echo "- Slug: \`$SLUG\`"
+            echo "- Branch: \`$BRANCH\`${PR:+, with open PR #$PR}"
+            echo "FACTORY_PROMPT_END"
+          } >> "$GITHUB_OUTPUT"
+
+      # The proof decides, not the model's exit, so the PR opens even when this step fails.
+      # The run is one turn, and the action exits when the model ends it. So the model gets no background jobs
+      # and no tool that waits for a later turn: neither would ever report back. One command gets 30 minutes,
+      # which covers every test in a layer.
+      - name: Fix the bug
+        id: claude
+        continue-on-error: true
+        uses: anthropics/claude-code-action@v1
+        env:
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
+          BASH_MAX_TIMEOUT_MS: "1800000"
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: ${{ steps.prompt.outputs.text }}
+          claude_args: |
+            --model ${{ env.FACTORY_MODEL }}
+            --max-turns ${{ env.FACTORY_MAX_TURNS }}
+            --allowedTools "Read,Grep,Glob,Edit,Write,Bash(uv run *),Bash(pnpm *),Bash(psql *),Bash(set -a *),Bash(set +a *),Bash(. ./.env *)"
+            --disallowedTools "Bash(git push *),Bash(gh *),ScheduleWakeup,Monitor,CronCreate"
+
+      - name: pnpm typecheck
+        id: typecheck
+        continue-on-error: true
+        run: pnpm typecheck
+        working-directory: ingestion
+
+      - name: Package tests
+        id: package_tests
+        continue-on-error: true
+        run: pnpm --recursive --workspace-concurrency=1 test
+        working-directory: ingestion
+
+      - name: dbt parse
+        id: dbt_parse
+        continue-on-error: true
+        run: uv run --project ../orchestration dbt parse
+        working-directory: transformation
+
+      - name: pytest
+        id: pytest
+        continue-on-error: true
+        run: uv run pytest
+        working-directory: orchestration
+
+      # The git config and hooks go back to their state before the model, so a filter or hook it set in the
+      # repo cannot change what goes into the patch.
+      - name: Save the model's changes as a patch
+        env:
+          FACTORY: ${{ steps.glue.outputs.dir }}
+          MODEL_OUTCOME: ${{ steps.claude.outcome }}
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+        run: |
+          cp "$RUNNER_TEMP/git-config" .git/config
+          rm -rf .git/hooks
+          mkdir -p "$RUNNER_TEMP/out"
+          git add -A
+          git diff --cached --binary > "$RUNNER_TEMP/out/changes.patch"
+          if [ -f .factory/result.md ]; then cp .factory/result.md "$RUNNER_TEMP/out/"; fi
+          {
+            echo "$MODEL_OUTCOME"
+            uv run --project orchestration python "$FACTORY/factory.py" model-error "${EXECUTION_FILE:-/nonexistent}"
+          } > "$RUNNER_TEMP/out/model.txt"
+
+      - name: Collect the transcript
+        id: transcript
+        if: always()
+        env:
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          FACTORY: ${{ steps.glue.outputs.dir }}
+        run: |
+          ls -laR ~/.claude/projects || echo "no session files under ~/.claude/projects"
+          mkdir -p "$RUNNER_TEMP/transcript" "$RUNNER_TEMP/out"
+          if [ -d ~/.claude/projects ]; then cp -R ~/.claude/projects/. "$RUNNER_TEMP/transcript/"; fi
+          if [ -f "$EXECUTION_FILE" ]; then cp "$EXECUTION_FILE" "$RUNNER_TEMP/transcript/"; fi
+          # A patch that holds the credential, as is or encoded, stays out of the artifact, which any signed-in
+          # user can read: the mask below hides only the plain form. The search reads the patch and each file it
+          # adds or changes, since a binary file's bytes do not show in a patch's text. The finding crosses as an
+          # output, so publish refuses the push and says to rotate the key. A search that cannot run counts as a
+          # finding. The glue runs on the system's python3, which needs nothing from the project the model edited.
+          # Like the mask, this runs where the model worked: it guards against a slip, and publish's own checks
+          # decide what is pushed.
+          if [ -f "$RUNNER_TEMP/out/changes.patch" ]; then
+            {
+              printf '%s\0' "$RUNNER_TEMP/out/changes.patch"
+              git diff --cached -z --name-only --no-renames --diff-filter=AM
+            } > "$RUNNER_TEMP/leak-list"
+            if ! python3 -I "$FACTORY/factory.py" leaks "$RUNNER_TEMP/leak-list" CLAUDE_CODE_OAUTH_TOKEN; then
+              rm -f "$RUNNER_TEMP/out/changes.patch"
+              echo "leaked=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+          python3 -I "$FACTORY/factory.py" scrub "$RUNNER_TEMP/transcript" CLAUDE_CODE_OAUTH_TOKEN
+          python3 -I "$FACTORY/factory.py" scrub "$RUNNER_TEMP/out" CLAUDE_CODE_OAUTH_TOKEN
+
+      # Only after the mask above ended well: a failed mask must not publish what it was meant to hide.
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.transcript.outcome == 'success'
+        with:
+          name: factory-core-build-${{ github.event.issue.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/transcript
+          include-hidden-files: true
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: factory-core-build-${{ github.event.issue.number }}-${{ github.run_id }}-out
+          path: ${{ runner.temp }}/out
+          overwrite: true
+          retention-days: 7
+
+  # A fresh runner the model never touched, with no token that can write and no secret. It runs the proof: the
+  # scoped test on the branch's base, where it must fail, and on the branch as publish will push it, where it
+  # must pass. It reads the scope comment again, so the test it runs on the base is the one the human approved.
+  # This keeps the model's turn away from the proof. It does not stop a patch written to cheat: the code of the
+  # base and of the patch runs here as the runner's own user and could forge what the job reports. So nothing
+  # is cached, that code gets no token and no file that steers the job, and the diff a human reviews stays the
+  # guard for the rest.
+  verify:
+    needs: [claim, work]
+    if: needs.claim.outputs.claimed == 'true' && needs.work.outputs.leaked != 'true'
+    concurrency:
+      group: factory-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: read
+    services:
+      warehouse:
+        image: postgres:16
+        env:
+          POSTGRES_USER: elt
+          POSTGRES_PASSWORD: elt
+          POSTGRES_DB: warehouse
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U elt -d warehouse"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    outputs:
+      status: ${{ steps.proof.outputs.status }}
+      kind: ${{ steps.proof.outputs.kind }}
+      detail: ${{ steps.proof.outputs.detail }}
+    steps:
+      # The whole history, so git finds the commit where the branch left the default branch.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Keep the default branch's glue
+        id: glue
+        run: |
+          cp -R .github/factory "$RUNNER_TEMP/glue"
+          echo "dir=$RUNNER_TEMP/glue" >> "$GITHUB_OUTPUT"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ingestion/package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Load .env.example into the environment
+        run: grep -E '^[A-Z_]+=' .env.example >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: factory-core-build-${{ github.event.issue.number }}-${{ github.run_id }}-out
+          path: ${{ runner.temp }}/out
+
+      # In a step of its own, so the token that reads the ticket is gone before any code under test runs.
+      - name: Fetch the ticket's comments
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --paginate --slurp "repos/$GH_REPO/issues/$ISSUE/comments" > "$RUNNER_TEMP/comments.json"
+
+      # The glue runs from a folder of its own, since uv looks for a .venv, a .python-version or a config in
+      # its folder and above, and the checkout holds the base's and then the model's files. An install runs
+      # package scripts of the code under test, so it gets no file that steers this job either.
+      - name: Run the proof
+        id: proof
+        env:
+          BOT: ${{ needs.claim.outputs.bot }}
+          GLUE: ${{ steps.glue.outputs.dir }}
+          BASE_SHA: ${{ needs.work.outputs.base_sha }}
+        run: |
+          scope="$RUNNER_TEMP/scope"
+          patch="$RUNNER_TEMP/out/changes.patch"
+          mkdir -p "$RUNNER_TEMP/neutral"
+          glue() { (cd "$RUNNER_TEMP/neutral" && uv run --no-project --no-config --python "$PYTHON_VERSION" --with 'pyyaml==6.0.3' python -I "$GLUE/factory.py" "$@"); }
+          install() { env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STATE -u GITHUB_STEP_SUMMARY uv run --project orchestration bj install; }
+          stop() { printf 'status=failed\nkind=%s\ndetail=%s\n' "$1" "$2" | tee -a "$GITHUB_OUTPUT"; exit 0; }
+
+          glue core-extract "$RUNNER_TEMP/comments.json" "$BOT" "$scope" > /dev/null || stop not_run "the ticket has no valid scope comment"
+          git fetch --quiet origin "$BASE_SHA"
+          base=$(git merge-base "$GITHUB_SHA" "$BASE_SHA") || stop not_run "the branch shares no commit with the default branch"
+
+          # The branch's base with the scoped test alone.
+          git checkout --quiet --detach "$base"
+          git apply "$scope/proof.patch" || stop not_run "the scoped test does not apply to the branch's base"
+          install || stop not_run "bj install failed on the branch's base"
+          glue proof-run "$scope" "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/red.tsv" || stop not_run "the scoped test could not run on the branch's base"
+          cat "$RUNNER_TEMP/red.tsv"
+
+          # The branch as publish will push it. Untracked files of the base go; ignored ones, such as the
+          # installed packages, stay for the next install to bring up to date.
+          git checkout --quiet --force --detach "$BASE_SHA"
+          git clean --quiet -fd
+          if [ -s "$patch" ]; then
+            git apply --index "$patch" || stop not_run "the build run's changes do not apply to the branch"
+          fi
+          install || stop not_run "bj install failed on the branch"
+          glue proof-run "$scope" "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/green.tsv" || stop not_run "the scoped test could not run on the branch"
+          cat "$RUNNER_TEMP/green.tsv"
+
+          glue proof-verdict "$scope" "$RUNNER_TEMP/red.tsv" "$RUNNER_TEMP/green.tsv" | tee -a "$GITHUB_OUTPUT"
+
+  # A fresh runner the model never touched, where every write after the claim happens. It runs no code from the
+  # work job or the verify job: it applies the patch with git and reads result.md and the verdict as text.
+  publish:
+    needs: [claim, work, verify]
+    if: always() && needs.claim.outputs.claimed == 'true'
+    concurrency:
+      group: factory-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BASE: ${{ github.event.repository.default_branch }}
+      BRANCH: ${{ needs.work.outputs.branch }}
+      SLUG: ${{ needs.work.outputs.slug }}
+    steps:
+      - name: Create the App token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.FACTORY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+          permission-metadata: read
+
+      # The whole history, so git finds the commit where the branch left the default branch.
+      - uses: actions/checkout@v4
+        if: needs.work.result == 'success'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The checks below run from this copy of the default branch's glue, not from the ticket's branch.
+      - name: Keep the default branch's glue
+        id: glue
+        if: needs.work.result == 'success'
+        run: |
+          cp -R .github/factory "$RUNNER_TEMP/glue"
+          echo "dir=$RUNNER_TEMP/glue" >> "$GITHUB_OUTPUT"
+
+      # Only for the proof check below, which needs PyYAML. No cache, and no python-version, which would make a
+      # virtualenv in the checkout.
+      - uses: astral-sh/setup-uv@v6
+        if: needs.work.result == 'success'
+        with:
+          enable-cache: false
+
+      - uses: actions/download-artifact@v4
+        if: needs.work.result == 'success'
+        with:
+          name: factory-core-build-${{ github.event.issue.number }}-${{ github.run_id }}-out
+          path: ${{ runner.temp }}/out
+
+      # Trusted code on a runner the model never touched masks the secrets in the PR body. The work job's
+      # own mask runs where the model can rewrite it, so it counts for nothing here. A raw secret in the
+      # patch's text is caught here; one hidden in an encoding is caught on the applied files below.
+      - name: Mask secrets in the PR body
+        id: secrets
+        if: needs.work.result == 'success'
+        env:
+          GLUE: ${{ steps.glue.outputs.dir }}
+          WORK_LEAKED: ${{ needs.work.outputs.leaked }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          # The mask runs whatever the artifact holds; a missing patch must not skip it.
+          if [ -f "$RUNNER_TEMP/out/changes.patch" ]; then cp "$RUNNER_TEMP/out/changes.patch" "$RUNNER_TEMP/changes.before"; fi
+          python3 -I "$GLUE/factory.py" scrub "$RUNNER_TEMP/out" CLAUDE_CODE_OAUTH_TOKEN
+          if [ -f "$RUNNER_TEMP/changes.before" ] && ! cmp -s "$RUNNER_TEMP/changes.before" "$RUNNER_TEMP/out/changes.patch"; then
+            echo "leaked=true" >> "$GITHUB_OUTPUT"
+            echo "::error::the model's changes contain a secret, so nothing is pushed"
+            exit 1
+          fi
+          # The work job keeps a patch that holds the secret out of the artifact, so there is none to search here.
+          if [ "$WORK_LEAKED" = true ]; then
+            echo "leaked=true" >> "$GITHUB_OUTPUT"
+            echo "::error::the work job found a secret in the model's changes, so nothing is pushed"
+            exit 1
+          fi
+
+      # A factory PR changes code and data files, never the factory itself, git's own settings, binaries
+      # (which a check cannot read), symlinks or modes. The patch's headers get a first look, and a header
+      # the check cannot read counts against it; then git applies the patch to the index and git's own
+      # listing of what it staged is checked again. Every changed file is searched for the secret and its
+      # common encodings, with the lists NUL-separated so a quoted path cannot hide a file. Any finding
+      # ends the run before anything is pushed.
+      - name: Apply the model's changes
+        id: apply
+        if: needs.work.result == 'success'
+        env:
+          GLUE: ${{ steps.glue.outputs.dir }}
+          BASE_SHA: ${{ needs.work.outputs.base_sha }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          git fetch --quiet origin "$BASE_SHA"
+          git checkout -B "$BRANCH" "$BASE_SHA"
+          patch="$RUNNER_TEMP/out/changes.patch"
+          if [ ! -s "$patch" ]; then exit 0; fi
+          if ! problems=$(python3 -I "$GLUE/factory.py" patch-check "$patch" 2>&1 >/dev/null); then
+            echo "forbidden=$problems" >> "$GITHUB_OUTPUT"
+            echo "::error::the model's changes hold $problems"
+            exit 1
+          fi
+          git -c core.hooksPath=/dev/null apply --index "$patch"
+          # git is the authority on what the patch did; the header check above is only an extra layer.
+          git diff --cached -z --name-only --no-renames > "$RUNNER_TEMP/staged-paths"
+          git diff --cached --summary > "$RUNNER_TEMP/staged-summary"
+          git diff --cached -z --numstat --no-renames > "$RUNNER_TEMP/staged-numstat"
+          if ! problems=$(python3 -I "$GLUE/factory.py" staged-check "$RUNNER_TEMP/staged-paths" "$RUNNER_TEMP/staged-summary" "$RUNNER_TEMP/staged-numstat" 2>&1 >/dev/null); then
+            echo "forbidden=$problems" >> "$GITHUB_OUTPUT"
+            echo "::error::the model's changes hold $problems"
+            exit 1
+          fi
+          git diff --cached -z --name-only --no-renames --diff-filter=AM > "$RUNNER_TEMP/changed-files"
+          if ! python3 -I "$GLUE/factory.py" leaks "$RUNNER_TEMP/changed-files" CLAUDE_CODE_OAUTH_TOKEN; then
+            echo "leaked=true" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      # The model can edit the test it must pass, and an old test that stands in its way. So the default
+      # branch's glue reads the scope comment again and, as data, compares each proof test file on the branch
+      # with the branch's base plus the scoped patch, and lists what the branch changed since that base: a
+      # proof file that differs, or an existing test the scope does not list, is a mismatch whatever verify
+      # said. A check that cannot run leaves the fix unproven. uv brings the PyYAML that orchestration/uv.lock
+      # pins, and runs from a folder of its own, since the checkout holds the model's files now.
+      - name: Check the shipped proof against the scope
+        id: proofcheck
+        if: needs.work.result == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BOT: ${{ needs.claim.outputs.bot }}
+          GLUE: ${{ steps.glue.outputs.dir }}
+          BASE_SHA: ${{ needs.work.outputs.base_sha }}
+        run: |
+          err="$RUNNER_TEMP/proof.err"
+          mkdir -p "$RUNNER_TEMP/neutral"
+          glue() { (cd "$RUNNER_TEMP/neutral" && uv run --no-project --no-config --python "$PYTHON_VERSION" --with 'pyyaml==6.0.3' python -I "$GLUE/factory.py" "$@"); }
+          stop() { printf 'status=failed\nkind=not_run\ndetail=the proof check could not run: %s\n' "$1" | tee -a "$GITHUB_OUTPUT"; exit 0; }
+
+          gh api --paginate --slurp "repos/$GH_REPO/issues/$ISSUE/comments" > "$RUNNER_TEMP/comments.json"
+          glue core-extract "$RUNNER_TEMP/comments.json" "$BOT" "$RUNNER_TEMP/scope" > /dev/null 2> "$err" || stop "$(grep -v '^ *$' "$err" | tail -n 1 | cut -c 1-400)"
+          base=$(git merge-base "$GITHUB_SHA" "$BASE_SHA") || stop "the branch shares no commit with the default branch"
+          git worktree add --quiet --detach "$RUNNER_TEMP/scoped" "$base"
+          git -C "$RUNNER_TEMP/scoped" -c core.hooksPath=/dev/null apply "$RUNNER_TEMP/scope/proof.patch" || stop "the scoped test does not apply to the branch's base"
+          git diff --cached -z --name-status --no-renames "$base" > "$RUNNER_TEMP/changes"
+          result=$(glue proof-check "$RUNNER_TEMP/scope" "$RUNNER_TEMP/scoped" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/changes" 2> "$err") || stop "$(grep -v '^ *$' "$err" | tail -n 1 | cut -c 1-400)"
+          printf '%s\n' "$result" | tee -a "$GITHUB_OUTPUT"
+
+      # The App's bot user signs the commit, so its id goes in the noreply address. A push the branch rejects,
+      # because someone pushed to it while the run worked, goes to a human: the run never forces a push.
+      - name: Commit and push
+        id: push
+        if: needs.work.result == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BOT: ${{ steps.app.outputs.app-slug }}[bot]
+        run: |
+          if ! git diff --cached --quiet; then
+            bot_id=$(gh api "/users/$BOT" --jq .id)
+            git -c core.hooksPath=/dev/null -c user.name="$BOT" -c user.email="$bot_id+$BOT@users.noreply.github.com" \
+              commit --no-verify -q -m "factory: fix #$ISSUE $SLUG" -m "Co-Authored-By: Claude <noreply@anthropic.com>"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          # The token travels in a header, as actions/checkout sends it, never in the URL git prints.
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          push_exit=0
+          git -c core.hooksPath=/dev/null -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            push origin "HEAD:refs/heads/$BRANCH" 2> "$RUNNER_TEMP/push.log" || push_exit=$?
+          cat "$RUNNER_TEMP/push.log" >&2
+          if [ "$push_exit" -ne 0 ]; then
+            if grep -qF '[rejected]' "$RUNNER_TEMP/push.log"; then echo "rejected=true" >> "$GITHUB_OUTPUT"; fi
+            exit 1
+          fi
+
+      # publish's own check wins over verify's verdict. verify's verdict counts only when that check ran to
+      # its end, which its `guards` line shows, and a verify job that did not report leaves the fix unproven.
+      # verify ran the code under test, so its words are flattened before they reach the PR body. The proof is
+      # of the commit this run pushed, so a branch that has moved since holds code nobody proved. The step's
+      # own status and detail are what the ticket hears.
+      - name: Open or update the draft PR
+        id: pr
+        if: needs.work.result == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TITLE: ${{ github.event.issue.title }}
+          STATUS: ${{ steps.proofcheck.outputs.status || (steps.proofcheck.outputs.guards && needs.verify.outputs.status) || 'failed' }}
+          KIND: ${{ steps.proofcheck.outputs.kind || (steps.proofcheck.outputs.guards && needs.verify.outputs.kind) || 'not_run' }}
+          DETAIL: ${{ steps.proofcheck.outputs.detail || (steps.proofcheck.outputs.guards && needs.verify.outputs.detail) || 'the proof was not checked in full' }}
+          GUARDS: ${{ steps.proofcheck.outputs.guards || 'not checked' }}
+          PUSHED: ${{ steps.push.outputs.sha }}
+          TYPECHECK: ${{ needs.work.outputs.typecheck }}
+          PACKAGE_TESTS: ${{ needs.work.outputs.package_tests }}
+          DBT_PARSE: ${{ needs.work.outputs.dbt_parse }}
+          PYTEST: ${{ needs.work.outputs.pytest }}
+        run: |
+          if [ "$STATUS" != passed ]; then
+            STATUS=failed
+            if [ "$KIND" = passed ]; then KIND=not_run; fi
+          fi
+          DETAIL=$(printf '%s' "$DETAIL" | tr '\n\r|' '   ' | cut -c 1-500)
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/$BRANCH" --jq .object.sha)
+          if [ "$head" != "$PUSHED" ]; then
+            STATUS=failed
+            KIND=not_run
+            DETAIL="the branch moved after this run pushed ${PUSHED:0:7}, so its head is not the commit the proof ran on"
+          fi
+          {
+            echo "status=$STATUS"
+            echo "detail=$DETAIL"
+          } >> "$GITHUB_OUTPUT"
+          body="$RUNNER_TEMP/pr-body.md"
+          {
+            if [ -s "$RUNNER_TEMP/out/result.md" ]; then cat "$RUNNER_TEMP/out/result.md"; else echo "The build run wrote no result.md. See the run."; fi
+            echo
+            echo "## Factory checks"
+            echo
+            echo "| Check | Result |"
+            echo "|---|---|"
+            echo "| Model step | $(tr '\n' ' ' < "$RUNNER_TEMP/out/model.txt" 2>/dev/null || echo unknown) |"
+            echo "| Proof, of \`${PUSHED:0:7}\` | $STATUS: $DETAIL |"
+            echo "| Guards the branch changes | $GUARDS |"
+            echo "| \`pnpm typecheck\` | $TYPECHECK |"
+            echo "| Package tests | $PACKAGE_TESTS |"
+            echo "| \`dbt parse\` | $DBT_PARSE |"
+            echo "| \`uv run pytest\` | $PYTEST |"
+            echo
+            if [ "$STATUS" = passed ]; then echo "Closes #$ISSUE"; else echo "Refs #$ISSUE"; fi
+            echo
+            echo "Build run: $RUN_URL"
+          } > "$body"
+          # This repo's own PR from the branch into the default branch: a pull request from a fork can carry the
+          # same branch name, and so can one into another branch. Every call below names the PR by its number.
+          pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --body-file "$body"
+          elif [ "$(gh api "repos/$GH_REPO/compare/$BASE...$BRANCH" --jq .ahead_by)" = 0 ]; then
+            # The model changed nothing, so the branch equals the base and a PR cannot open. The ticket hears why.
+            echo "nothing=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          else
+            url=$(gh pr create --draft --base "$BASE" --head "$BRANCH" --title "$TITLE" --body-file "$body")
+            pr=${url##*/}
+          fi
+          case "$pr" in
+            ''|*[!0-9]*) echo "::error::gh did not say which PR it opened"; exit 1 ;;
+          esac
+          labels=$(gh pr view "$pr" --json labels --jq '.labels[].name')
+          case "$KIND" in
+            passed) want="" ;;
+            mismatch) want=proof-failed ;;
+            *) want=not-verified ;;
+          esac
+          for label in proof-failed not-verified; do
+            if [ "$label" = "$want" ]; then
+              gh pr edit "$pr" --add-label "$label"
+            elif grep -qx "$label" <<<"$labels"; then
+              gh pr edit "$pr" --remove-label "$label"
+            fi
+          done
+          echo "url=$(gh pr view "$pr" --json url --jq .url)" >> "$GITHUB_OUTPUT"
+
+      # A failed proof or a failed repo check means a human must look before the PR is ready for review.
+      - name: Report on the ticket
+        if: needs.work.result == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+          STATUS: ${{ steps.pr.outputs.status }}
+          DETAIL: ${{ steps.pr.outputs.detail }}
+          NOTHING: ${{ steps.pr.outputs.nothing }}
+          CHECKS: ${{ needs.work.outputs.typecheck }} ${{ needs.work.outputs.package_tests }} ${{ needs.work.outputs.dbt_parse }} ${{ needs.work.outputs.pytest }}
+        run: |
+          checks="repo checks passed"
+          if [ "$CHECKS" != "success success success success" ]; then checks="a repo check failed"; fi
+          model=""
+          if [ -s "$RUNNER_TEMP/out/model.txt" ] && [ "$(head -n 1 "$RUNNER_TEMP/out/model.txt")" != success ]; then
+            model=" The model step ended in $(tr '\n' ' ' < "$RUNNER_TEMP/out/model.txt")."
+          fi
+          if [ "$NOTHING" = true ]; then
+            gh issue comment "$ISSUE" --body "Build run $RUN_URL changed nothing, so no PR opened. Proof: $STATUS, $DETAIL; $checks.$model"
+            gh issue edit "$ISSUE" --add-label ready-for-human
+            exit 0
+          fi
+          gh issue comment "$ISSUE" --body "Build run: $PR_URL. Proof: $STATUS, $DETAIL; $checks.$model"
+          if [ "$STATUS" != passed ] || [ "$checks" != "repo checks passed" ]; then
+            gh issue edit "$ISSUE" --add-label ready-for-human
+          fi
+
+      - name: Hand the ticket to a human
+        if: failure() || needs.work.result != 'success'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SCOPED: ${{ needs.work.outputs.scoped }}
+          PROOF_APPLIES: ${{ needs.work.outputs.proof_applies }}
+          REJECTED: ${{ steps.push.outputs.rejected }}
+          LEAKED: ${{ steps.secrets.outputs.leaked || steps.apply.outputs.leaked }}
+          FORBIDDEN: ${{ steps.apply.outputs.forbidden }}
+          SCRUBBED: ${{ steps.secrets.outcome }}
+        run: |
+          if [ "$LEAKED" = true ]; then
+            message="The build run's changes contained a secret, so nothing was pushed. Rotate the key and read the run: $RUN_URL."
+          elif [ -n "$FORBIDDEN" ]; then
+            message="The build run's changes touched what the factory never pushes ($FORBIDDEN), so nothing was pushed. See run $RUN_URL."
+          elif [ "$REJECTED" = true ]; then
+            message="The build run did not push: \`$BRANCH\` moved while the run worked, and the run never forces a push. See run $RUN_URL."
+          elif [ "$SCOPED" = false ]; then
+            message="The build run found no valid scope comment from the factory, so the ticket needs a scope run first: add \`scope\`. See run $RUN_URL."
+          elif [ "$SCOPED" = open ]; then
+            message="The scope comment still lists open questions, and a build run settles none. Answer them on the ticket, then add \`scope\` again. See run $RUN_URL."
+          elif [ "$PROOF_APPLIES" = false ]; then
+            message="The scoped test no longer fits \`$BRANCH\`: the branch or the test changed since the scope run. Add \`scope\` again, or fix the branch by hand. See run $RUN_URL."
+          else
+            message="The build run failed before it could report; see run $RUN_URL."
+          fi
+          # The model's diagnostic goes out only once the trusted mask above has run over it.
+          if [ "$SCRUBBED" = success ] && [ -s "$RUNNER_TEMP/out/model.txt" ] && [ "$(head -n 1 "$RUNNER_TEMP/out/model.txt")" != success ]; then
+            message="$message The model step ended in $(tr '\n' ' ' < "$RUNNER_TEMP/out/model.txt")."
+          fi
+          gh issue comment "$ISSUE" --body "$message"
+          gh issue edit "$ISSUE" --add-label ready-for-human
