@@ -736,6 +736,11 @@ def test_a_refactor_may_list_a_proof_test_as_one_that_changes():
     assert factory.core_scope_errors(factory.load_yaml(scope, "scope.yaml"), "") == []
 
 
+def test_a_refactor_lists_the_readmes_whose_contract_changes_in_any_folder():
+    scope = REFACTOR_SCOPE.replace("contract_changes: []", "contract_changes: [ingestion/lib/README.md, README.md]")
+    assert factory.core_scope_errors(factory.load_yaml(scope, "scope.yaml"), "") == []
+
+
 def test_a_proof_that_carries_the_fix_posts_no_comment(tmp_path, capsys):
     fix = f"diff --git a/{FIX} b/{FIX}\nindex 1111111..2222222 100644\n--- a/{FIX}\n+++ b/{FIX}\n@@ -1 +1 @@\n-a.localeCompare(b)\n+a < b\n"
     assert factory.main(["core-comment", str(core_scope_output(tmp_path, patch=PROOF_PATCH + fix)), "--base", BASE, "--kind", "bug"]) == 1
