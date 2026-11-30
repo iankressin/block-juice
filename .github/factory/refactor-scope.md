@@ -39,9 +39,9 @@ Pick 1 to 4 test files that exist on this commit and exercise the code the refac
 - Run each: `pnpm -C <package folder> exec tsx --test src/<file>.test.ts`, or `uv run --project orchestration pytest orchestration/tests/<file>.py`. It must pass, and finish within five minutes.
 - Check that each one can fail: change by hand the behaviour it should hold, run it, see it fail, and put the code back exactly. A test that cannot fail holds nothing.
 
-Change no file. The workflow drops every change and runs the proof tests on this commit as it stands. Do not run git or gh.
+When you end the turn, leave no file changed outside `.factory/`. The workflow drops every change and runs the proof tests on this commit as it stands. Do not run git or gh.
 
-List under `tests_may_change` each existing test that must change because a path or a name it uses moves, a proof test too, and give the reason for each in the comment. A test file that moves with its code counts: list its old path. A build run that changes a test you did not list fails its proof. The same goes for a helper tests share (`*.fixture.ts`) and for a file that says how tests run (`conftest.py`, `pytest.ini`, `.npmrc`): list one only when the refactor cannot do without the change. `tests_may_change` takes tests, those helpers and those files, and nothing else.
+List under `tests_may_change` each existing test that must change because a path or a name it uses moves, a proof test too, and give the reason for each in the comment. A test file that moves with its code counts: list its old path, and its new one too unless it is a `test_*.py` or a `*.test.ts`. A build run that changes a test you did not list fails its proof. The same goes for a helper tests share (`*.fixture.ts`) and for a file that says how tests run (`conftest.py`, `pytest.ini`, `.npmrc`): list one only when the refactor cannot do without the change. `tests_may_change` takes tests, those helpers and those files, and nothing else.
 
 A refactor that only a dbt model, a dbt macro or an analysis can show has no place among the three above. Stop (below) and say so: this run cannot scope it yet.
 
