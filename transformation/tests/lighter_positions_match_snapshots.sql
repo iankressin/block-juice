@@ -11,8 +11,9 @@
 -- load, never counts. An exit does not count as a later fill: exits come from the Explorer log, which is
 -- current, so a later exit says nothing about whether the fills have caught up. Gaps elsewhere in the
 -- chain do not matter, since each fill's position_after is S3's own position_before plus its size.
--- The chain comes from lighter_account_fills, not from the ledger, so a wrong position_after in the ledger
--- still lists here instead of hiding its readings.
+-- The chain comes from every loaded perp fill of a listed account in lighter_account_fills, not from the
+-- ledger, so a fill the ledger lacks, or a wrong position_after in it, still lists here instead of hiding
+-- its readings. A listed account is one in stg_lighter__account_logs, as for the ledger.
 -- What it cannot see: unloaded trades that net to zero between the two fills around a reading, which
 -- leave the chain whole although the position moved between them.
 -- Readings and fills are sorted together per account and market, forward to carry the last fill's position
@@ -20,23 +21,29 @@
 -- sorts, not one ledger scan per reading. It warns, not fails, since the readings come from a live API.
 {{ config(severity='warn') }}
 
-with fills as (
-    select
-        ledger.account_index,
-        ledger.market_id,
-        ledger.event_time,
-        ledger.trade_id,
-        ledger.id,
-        ledger.position_after,
-        source.position_before as chain_before,
-        source.position_after as chain_after
-    from {{ ref('lighter_account_ledger') }} as ledger
-    inner join {{ ref('lighter_account_fills') }} as source
-        on 'fill:' || source.id = ledger.id
-    where ledger.kind = 'fill'
+with listed as (
+    select distinct account_index from {{ ref('stg_lighter__account_logs') }}
 ),
 
--- At one time, ledger rows sort before a reading, since the reading counts rows at or before read_at.
+chain as (
+    select
+        fills.account_index,
+        fills.market_id,
+        fills.trade_time,
+        fills.trade_id,
+        fills.id,
+        fills.position_before,
+        fills.position_after
+    from {{ ref('lighter_account_fills') }} as fills
+    inner join listed
+        on listed.account_index = fills.account_index
+    inner join {{ ref('lighter_markets') }} as markets
+        on markets.market_id = fills.market_id
+        and markets.market_type = 'perp'
+),
+
+-- At one time, ledger rows and fills sort before a reading, since the reading counts rows at or before
+-- read_at. A fill gives two rows: its ledger row, which carries the ledger's position, and its chain row.
 points as (
     select
         account_index,
@@ -46,28 +53,28 @@ points as (
         trade_id,
         id,
         position_after,
-        chain_before,
-        chain_after,
+        null::numeric as chain_before,
+        null::numeric as chain_after,
         null::numeric as snapshot_position,
         null::timestamptz as read_at
-    from fills
+    from {{ ref('lighter_account_ledger') }}
+    where kind in ('fill', 'exit_position')
 
     union all
 
     select
         account_index,
         market_id,
-        event_time,
+        trade_time,
         0,
-        null,
+        trade_id,
         id,
+        null,
+        position_before,
         position_after,
         null,
-        null,
-        null,
         null
-    from {{ ref('lighter_account_ledger') }}
-    where kind = 'exit_position'
+    from chain
 
     union all
 
