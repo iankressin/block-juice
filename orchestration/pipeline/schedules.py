@@ -11,7 +11,8 @@ DEFAULT_CRON = "0 6 * * *"
 # The job that builds every pipeline. Dagster refuses two jobs of one name, so no marts folder may take it.
 DAILY_JOB = "daily"
 # A pipeline that runs at another time gets an entry here: {"prices": "0 * * * *"}.
-CRON_OVERRIDES: dict[str, str] = {}
+# lighter waits for the day files in Lighter's S3 bucket, which land about 07:03 UTC.
+CRON_OVERRIDES: dict[str, str] = {"lighter": "30 7 * * *"}
 
 
 def pipelines(marts_dir: Path, overrides: dict[str, str]) -> dict[str, str]:
