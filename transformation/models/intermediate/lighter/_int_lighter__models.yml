@@ -54,7 +54,7 @@ unit_tests:
   - name: market_id_is_the_public_index_when_set
     description: >-
       Lighter reuses slot 51. On 2026-11-16 it traded PRL, public id 4097. Before 2026-08-20 the file
-      has no public id, and slot 51 was RESOLV, public id 51.
+      has no public id, so slot 51 is taken as public id 51, RESOLV, an inference NOTES.md has not proven.
     model: int_lighter_trades
     given:
       - input: ref('stg_lighter__trades')

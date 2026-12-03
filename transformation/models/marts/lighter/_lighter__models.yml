@@ -198,7 +198,8 @@ models:
       - name: market_id
         description: >-
           The public market id the API uses: the file's `public_market_index`, or its slot before
-          2026-08-20, when the file has no public id. Join on this, never on `slot_market_id`.
+          2026-08-20, when the file has no public id. That the slot was the public id then is inferred,
+          not proven. Join on this, never on `slot_market_id`.
         data_tests: [not_null]
       - name: slot_market_id
         description: The file's `market_id`, a slot that Lighter reuses for later markets.

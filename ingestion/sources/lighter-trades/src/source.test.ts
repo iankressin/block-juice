@@ -46,8 +46,8 @@ async function dayFile(t: TestContext, date: string, trades: Trade[]): Promise<B
   );
 }
 
-// ETH is public 0. In S3, slot 51 held RESOLV (public 51) before 2026-08-20 and PRL (public 4097) on
-// 2026-11-16 (NOTES.md, Market identity).
+// ETH is public 0. In S3, slot 51 counts as RESOLV (public 51) before 2026-08-20, by inference, and held
+// PRL (public 4097) on 2026-11-16 (NOTES.md, Market identity).
 const MARKETS = [
   { market_id: 0, symbol: "ETH", market_type: "perp", size_decimals: 4, price_decimals: 2 },
   { market_id: 51, symbol: "RESOLV", market_type: "perp", size_decimals: 0, price_decimals: 6 },
