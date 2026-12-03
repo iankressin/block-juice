@@ -4,6 +4,8 @@
 -- (catalog/vendors/lighter/NOTES.md, Funding prefix sums, L21). int_lighter_funding_payments rests on that
 -- rule and on the sign it gives. Each prefix value counts from the first entry that carries it, and a step
 -- covers the hour marks after the first entry with the older value, up to the first with the newer one. A
+-- market's last entry also ends a step when it carries the value before it, so the hour marks after the
+-- last change are compared too: there the prefix did not move, so their rates must sum to 0. A
 -- step is compared only when lighter_funding_rates has every hour mark it covers, since markets outside the
 -- fundings source's markets.json have no rates. It warns, not fails: a market whose entries are an hour or
 -- more apart can see a value first just after the mark that set it, so that mark falls outside its step.
@@ -26,7 +28,8 @@ changes as (
         prefix_sum,
         log_time,
         hash,
-        lag(prefix_sum) over (partition by market_id order by log_time, hash) as previous_entry_prefix_sum
+        lag(prefix_sum) over (partition by market_id order by log_time, hash) as previous_entry_prefix_sum,
+        lead(log_time) over (partition by market_id order by log_time, hash) is null as is_last
     from entries
 ),
 
@@ -39,6 +42,7 @@ steps as (
         lag(log_time) over (partition by market_id order by log_time, hash) as previous_first_seen
     from changes
     where previous_entry_prefix_sum is distinct from prefix_sum
+        or is_last
 ),
 
 compared as (

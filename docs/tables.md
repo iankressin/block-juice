@@ -738,7 +738,7 @@ The `lighter` pipeline builds it from [`lighter_account_movements`](#lighter-acc
 
 Three warn tests check the ledger against Lighter's own data:
 
-- `lighter_funding_prefix_steps_match_rates` lists each step of a market's `funding_rate_prefix_sum`, as the logs' `TradeWithFunding` entries carry it, that differs from the hourly rates between: 10^8 × `value_usdc_per_unit` per hour mark, up for `long` and down for `short`. It compares only steps whose every hour mark has a loaded rate.
+- `lighter_funding_prefix_steps_match_rates` lists each step of a market's `funding_rate_prefix_sum`, as the logs' `TradeWithFunding` entries carry it, that differs from the hourly rates between: 10^8 × `value_usdc_per_unit` per hour mark, up for `long` and down for `short`. A market's last entry counts as a step too, of 0 when its prefix has not moved since the last change, so the rates after that change must sum to 0. It compares only steps whose every hour mark has a loaded rate.
 - `lighter_positions_match_snapshots` lists each position in [`lighter_account_position_snapshots`](#lighter-account-snapshots) that differs from the account's position after its last fill or exit in that market up to the reading, or 0 with none.
 - `lighter_ledger_matches_collateral` lists each pair of consecutive readings in `lighter_account_snapshots` whose change in `collateral` differs from the sum of the account's USDC perps `amount` between them, beyond 0.000002 per row summed plus the funding rounding above. It skips a pair when a position in either reading is not in cross margin (`margin_mode` 0), when a row between them has a null `amount`, or when either reading holds a position in a market with no loaded fills for the account.
 
