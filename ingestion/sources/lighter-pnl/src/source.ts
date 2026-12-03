@@ -40,7 +40,8 @@ const pnlReply = z.object({ pnl: z.array(z.looseObject({ timestamp: z.number().i
 // Reads each account's whole `1d` series from START_TIME and its last 7 days of `1h` once a run, as two
 // calls. Each point is kept as sent, in a record keyed by account, resolution and time: a later run writes
 // the same row again, and a point Lighter corrects replaces the old one. Lighter ends a series with a point
-// at the request time. That point is open and off the resolution's boundary, so it waits for the next run.
+// at the request time. That point is open, so it waits for the next run, even when the request time falls
+// on the resolution's boundary.
 export const pnlSource = (clock: Clock = systemClock): Source<LighterPnlEnv, PnlCall> => ({
   name: "lighter",
   table: "pnl",
@@ -69,7 +70,7 @@ export const pnlSource = (clock: Clock = systemClock): Source<LighterPnlEnv, Pnl
         };
         const reply = await lighter.get("/api/v1/pnl", query, pnlReply);
         const records = reply.pnl
-          .filter((point) => point.timestamp % PERIOD_S[call.resolution] === 0)
+          .filter((point) => point.timestamp < endS && point.timestamp % PERIOD_S[call.resolution] === 0)
           .map((point) => ({
             id: `${call.account_index}:${call.resolution}:${point.timestamp}`,
             callId: callId(call),

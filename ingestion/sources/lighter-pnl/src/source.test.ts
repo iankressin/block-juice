@@ -59,9 +59,9 @@ async function fakeLighter(t: TestContext, answers: Answers) {
   return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, requests };
 }
 
-/** A clock stopped at NOW that a sleep moves forward at once. */
-function fakeClock(): Clock {
-  let now = NOW;
+/** A clock stopped at `start` that a sleep moves forward at once. */
+function fakeClock(start = NOW): Clock {
+  let now = start;
   return { now: () => now, sleep: async (ms) => void (now += ms) };
 }
 
@@ -77,8 +77,8 @@ async function addressesHold(t: TestContext, addresses: unknown) {
   process.chdir(dir);
 }
 
-async function run(url: string, retry: PnlCall[] = [], startTime = START_TIME) {
-  const source = pnlSource(fakeClock());
+async function run(url: string, retry: PnlCall[] = [], startTime = START_TIME, now = NOW) {
+  const source = pnlSource(fakeClock(now));
   const env = source.env.parse({
     LIGHTER_API_URL: url,
     LIGHTER_REQUESTS_PER_MINUTE: "60",
@@ -151,6 +151,20 @@ test("the point at the request time waits for the next run", async (t) => {
   assert.deepEqual(
     records.map((r) => r.id),
     [`313004:1d:${MIDNIGHT}`, `313004:1h:${MIDNIGHT + 3600 * 13}`],
+  );
+});
+
+test("a request sent on a boundary leaves the point at the request time for the next run", async (t) => {
+  await addressesHold(t, { accounts: [313004] });
+  // Sent 400 ms after midnight, so the request time is both the day's and the hour's boundary.
+  const { url } = await fakeLighter(t, {
+    "1d": () => ok("1d", [point(MIDNIGHT - 86400), point(MIDNIGHT)]),
+    "1h": () => ok("1h", [point(MIDNIGHT - 3600), point(MIDNIGHT)]),
+  });
+  const records = (await run(url, [], START_TIME, MIDNIGHT * 1000 + 400)).flatMap((b) => b.records);
+  assert.deepEqual(
+    records.map((r) => r.id),
+    [`313004:1d:${MIDNIGHT - 86400}`, `313004:1h:${MIDNIGHT - 3600}`],
   );
 });
 
