@@ -21,7 +21,10 @@
 -- fill's position_after, which assumes no trade went unloaded. Nor can it show a gap whose unloaded trades
 -- net to zero, so that a fill's position_before equals the position_after of the fill before it: the marks
 -- between carry that position, though it may have moved and come back. Listing the account in
--- lighter-trades' addresses.json loads all its trades and makes those hours right.
+-- lighter-trades' addresses.json, with no markets key or with every market it trades, loads all its trades
+-- and closes those gaps on each day whose S3 file loaded. A day whose file failed to load holds no trades
+-- for any account until a later run loads it, so it is such a gap meanwhile; its dead letter on
+-- lighter/trades shows it.
 with listed as (
     select distinct account_index from {{ ref('stg_lighter__account_logs') }}
 ),

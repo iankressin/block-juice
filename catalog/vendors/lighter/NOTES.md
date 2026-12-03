@@ -360,7 +360,7 @@ for b in 50000 99999 100000; do sleep 2; curl -s "$EXP/batches/$b" | jq -c --arg
 
 ## Plan 2 proof table
 
-Every command ran on 2026-11-18, L30's on 2026-11-20 and L31's on 2026-12-03, and printed the value in the table. L<n> is plan 2's P<n>; plan 1's rows above keep their P ids. Run them in an empty folder with `curl`, `jq` and the `duckdb` CLI; L19 writes `l19.jsonl`, which L20 and L21 read. Set:
+Every command ran on 2026-11-18, L30's on 2026-11-20 and L31's on 2026-12-03, and printed the value in the table. L<n> is plan 2's P<n>; plan 1's rows above keep their P ids. Run them in an empty folder with `curl`, `jq` and the `duckdb` CLI, and run L18 and L21 with BSD `date`, as on macOS: they call `date -j -f` and `date -r <seconds>`, and GNU `date` has no `-j` and reads `-r` as a file; L19 writes `l19.jsonl`, which L20 and L21 read. Set:
 
 ```sh
 API=https://mainnet.zklighter.elliot.ai/api/v1
