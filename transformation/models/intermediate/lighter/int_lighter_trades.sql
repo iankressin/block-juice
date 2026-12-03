@@ -42,13 +42,14 @@ select
     trades.ask_account_id as ask_account_index,
     trades.bid_account_id as bid_account_index,
     -- Units: trade fees are parts per million of notional, so fee_usdc is usdc_amount × fee / 10^12.
-    -- vendor.yaml gives the integrator fees the same unit.
+    -- vendor.yaml gives the integrator fees the same unit. usdc_amount turns numeric before the product,
+    -- which in bigint overflows above about 922 million USDC at a fee of 10000.
     trades.maker_fee_raw as maker_fee_ppm,
     trades.taker_fee_raw as taker_fee_ppm,
-    trim_scale(trades.usdc_amount_raw * trades.maker_fee_raw * power(10::numeric, -12)) as maker_fee_usdc,
-    trim_scale(trades.usdc_amount_raw * trades.taker_fee_raw * power(10::numeric, -12)) as taker_fee_usdc,
-    trim_scale(trades.usdc_amount_raw * trades.integrator_maker_fee_raw * power(10::numeric, -12)) as integrator_maker_fee_usdc,
-    trim_scale(trades.usdc_amount_raw * trades.integrator_taker_fee_raw * power(10::numeric, -12)) as integrator_taker_fee_usdc,
+    trim_scale(trades.usdc_amount_raw::numeric * trades.maker_fee_raw * power(10::numeric, -12)) as maker_fee_usdc,
+    trim_scale(trades.usdc_amount_raw::numeric * trades.taker_fee_raw * power(10::numeric, -12)) as taker_fee_usdc,
+    trim_scale(trades.usdc_amount_raw::numeric * trades.integrator_maker_fee_raw * power(10::numeric, -12)) as integrator_maker_fee_usdc,
+    trim_scale(trades.usdc_amount_raw::numeric * trades.integrator_taker_fee_raw * power(10::numeric, -12)) as integrator_taker_fee_usdc,
     trades.ask_id as ask_order_index,
     trades.bid_id as bid_order_index,
     -- Units, Positions: a side's position before the trade is signed and scaled like size, and its
