@@ -21,6 +21,7 @@ The dbt project's Jinja macros. They fall into three groups: the window and toke
 ### Test helpers
 
 - `erc20_balance_pairs.sql`: `erc20_balance_pairs()`. Pairs of consecutive readings in `ref('stg_ethereum__erc20_balances')` per wallet and token: `wallet`, `token`, `from_block`, `to_block`, `balance_change`. It covers each interval in `var('coverage')['ethereum.erc20_transfers']` (`verified_ranges`, or `covered`), from the block before the interval, for the coverage filter's `tokens` and, when given, `wallets`. `bj answer` fills that entry from the answer's own input `filter` and the ranges the recorded loads prove for it, not from the source's `addresses.json`. Called by `tests/erc20_transfers_match_balances.sql` and `tests/erc20_transfers_match_balances_has_pairs.sql`.
+- `raw_checkpoints.sql`: `raw_checkpoints()`. The `_checkpoints` table in `RAW_SCHEMA`, or, before any call source has made it, an empty set with its columns: `source_table`, `key`, `value`, `updated_at`. Called by `tests/lighter_listed_accounts_have_log_entries.sql` and `tests/lighter_account_flows_match_pnl.sql`.
 
 ### Mart builds and raw-table indexes
 
@@ -36,6 +37,7 @@ The dbt project's Jinja macros. They fall into three groups: the window and toke
 - An analysis takes its blocks from `window_start`, `window_end` or `in_window`, or, for the token analyses, from `var('token').windows` through `token_transfers()` and `token_bridge_transfers()`. `orchestration/tests/test_analysis_rules.py` fails when an analysis's SQL writes a bound of its question's `window` or `eval_window`; it lets other block numbers stay. Without `var('window')` for the chain, the bound compiles to `'no window for <chain>: run bj answer'::bigint`: the SQL compiles, as CI needs, and fails when run, so no number comes from the wrong blocks.
 - `token_transfers` and `token_bridge_transfers` lowercase the configured token before they compare it.
 - `erc20_balance_pairs`: with no coverage for `ethereum.erc20_transfers` it returns no rows, so the coverage tests compare nothing in a plain build. `bj answer` passes `var('coverage')` (`orchestration/pipeline/cli/answer.py:run_dbt_tests`). Readings with a null `balance` are skipped, and no pair crosses a gap between two intervals.
+- `raw_checkpoints` looks the table up when the test runs, not when dbt parses. On a warehouse where no call source has run, such as CI's empty raw tables, a test over it returns no rows, so dbt build does not skip the models after it.
 - `fact_config`: `fact_strategy` must be `table` or `reconcile`, and `fact_indexes` a YAML boolean, or compilation fails.
 - `get_incremental_reconcile_sql` raises without a `unique_key`. It checks the whole new result (key columns `not null`, a unique index) before it changes the mart table. A `numeric` column whose scale changes counts as changed.
 - `index_state_readings` raises on an unknown family and skips a raw table that does not exist. It raises if its index name already belongs to another table.
