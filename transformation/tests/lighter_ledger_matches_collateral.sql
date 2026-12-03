@@ -4,6 +4,9 @@
 -- and funding (catalog/vendors/lighter/NOTES.md, Account value). The funding sign is L21's and the pnl scale
 -- plan 1's P9.
 -- A pair counts only when:
+--   - both readings lie in the window the account-log source loaded, from its latest checkpoint's origin to
+--     its last read, as in lighter_account_flows_match_pnl: money moves come only from those logs, so one
+--     outside the window is missing from the ledger;
 --   - every position in both readings has margin_mode 0: an isolated position holds margin of its own, and
 --     how that shows in collateral is unproven;
 --   - no ledger row of the account between them has a null amount, since its effect is unknown;
@@ -39,6 +42,16 @@ with fill_spans as (
     from {{ ref('lighter_account_ledger') }}
     where kind = 'fill'
     group by account_index
+),
+
+log_windows as (
+    select distinct on (checkpoint.value ->> 'account_index')
+        (checkpoint.value ->> 'account_index')::bigint as account_index,
+        to_timestamp((checkpoint.value ->> 'origin')::bigint / 1000.0) as window_start,
+        to_timestamp((checkpoint.value ->> 'read_at')::bigint / 1000.0) as window_end
+    from {{ raw_checkpoints() }} as checkpoint
+    where checkpoint.source_table = 'lighter_account_logs'
+    order by checkpoint.value ->> 'account_index', checkpoint.updated_at desc
 ),
 
 -- Each fill of a ledger account, in its market's order, with the position_after of the fill before it.
@@ -193,6 +206,10 @@ compared as (
         on fill_spans.account_index = pairs.account_index
         and fill_spans.first_fill_time <= pairs.previous_read_at
         and fill_spans.last_fill_time > pairs.read_at
+    inner join log_windows
+        on log_windows.account_index = pairs.account_index
+        and log_windows.window_start <= pairs.previous_read_at
+        and log_windows.window_end >= pairs.read_at
     where pairs.previous_read_at is not null
         and pairs.unknown_rows_between = 0
         and pairs.gaps_between = 0
