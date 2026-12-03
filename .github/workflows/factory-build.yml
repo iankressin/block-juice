@@ -1,7 +1,7 @@
 # The factory's build run (docs/agents/factory.md). A human's `ready-for-agent` label starts it. Three jobs, so
 # the model never shares a machine with a token that can write. `claim` removes the label with the App's token.
 # `work`, with read-only access, reads the newest scope comment, checks out factory/<issue>-<slug>, has the model
-# build the pipeline and its reference test over the eval window, runs the reference test again as the verdict,
+# build the pipeline and its reference over the eval window, answers over the eval window again as the verdict,
 # runs the repo's checks and saves the model's changes as a patch. `publish`, on a fresh runner, commits the
 # patch, pushes it and opens or updates a draft PR with the App's token.
 name: Factory build
@@ -23,9 +23,11 @@ env:
   RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
 jobs:
-  # The run's first write. A run that finds the label gone does nothing else.
+  # The run's first write. A run that finds the label gone does nothing else. Only the repository owner's label
+  # starts a run: anyone can file an issue, and the labels an issue form applies count as the filer's. A ticket
+  # labelled `bug` or `refactor` is a core ticket, which factory-core-build.yml takes.
   claim:
-    if: github.event.label.name == 'ready-for-agent'
+    if: github.event.label.name == 'ready-for-agent' && github.event.sender.login == github.repository_owner && !(contains(github.event.issue.labels.*.name, 'bug') || contains(github.event.issue.labels.*.name, 'refactor'))
     # On each job, not the workflow, so a run for any other label never joins the queue and bumps a waiting job.
     concurrency:
       group: factory-${{ github.event.issue.number }}
@@ -93,7 +95,6 @@ jobs:
       scoped: ${{ steps.scope.outputs.scoped }}
       slug: ${{ steps.scope.outputs.slug }}
       branch: ${{ steps.scope.outputs.branch }}
-      test: ${{ steps.scope.outputs.test }}
       base_sha: ${{ steps.branch.outputs.base_sha }}
       status: ${{ steps.verdict.outputs.status }}
       kind: ${{ steps.verdict.outputs.kind }}
@@ -125,6 +126,8 @@ jobs:
         working-directory: orchestration
 
       # scoped=false tells publish the ticket has no valid scope comment, as against a step that failed earlier.
+      # The model reads the scope in .factory/, inside the checkout it edits, and can rewrite anything on this
+      # runner, so publish reads the scope comment again to check the reference the model shipped.
       - name: Read the scope comment
         id: scope
         env:
@@ -133,13 +136,15 @@ jobs:
           FACTORY: ${{ steps.glue.outputs.dir }}
         run: |
           raw="$RUNNER_TEMP/raw"
-          mkdir -p "$raw"
-          gh api "repos/$GH_REPO/issues/$ISSUE" > "$raw/issue.json"
+          mkdir -p "$raw" .factory
+          # The issue as it was when the owner added the label, so an edit after the label waits for the next one.
+          jq .issue "$GITHUB_EVENT_PATH" > "$raw/issue.json"
           gh api --paginate --slurp "repos/$GH_REPO/issues/$ISSUE/comments" > "$raw/comments.json"
-          if ! uv run --project orchestration python "$FACTORY/factory.py" extract "$raw/comments.json" "$BOT" .factory > "$RUNNER_TEMP/scope.out"; then
+          if ! uv run --project orchestration python "$FACTORY/factory.py" extract "$raw/comments.json" "$BOT" "$RUNNER_TEMP/scope" > "$RUNNER_TEMP/scope.out"; then
             echo "scoped=false" >> "$GITHUB_OUTPUT"
             exit 1
           fi
+          cp "$RUNNER_TEMP/scope/scope.yaml" "$RUNNER_TEMP/scope/reference.csv" .factory/
           slug=$(sed -n 's/^slug=//p' "$RUNNER_TEMP/scope.out")
           name=$(sed -n 's/^name=//p' "$RUNNER_TEMP/scope.out")
           {
@@ -147,7 +152,6 @@ jobs:
             echo "slug=$slug"
             echo "name=$name"
             echo "branch=factory/$ISSUE-$slug"
-            echo "test=${name}_matches_reference"
           } >> "$GITHUB_OUTPUT"
 
       # base_sha is the commit publish applies the model's patch to. The git config is saved for the step that
@@ -171,10 +175,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.scope.outputs.branch }}
+          BASE: ${{ github.event.repository.default_branch }}
           FACTORY: ${{ steps.glue.outputs.dir }}
         run: |
           raw="$RUNNER_TEMP/raw"
-          pr=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          # This repo's own PR from the branch into the default branch: a pull request from a fork can carry the
+          # same branch name, and so can one into another branch.
+          pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
           if [ -n "$pr" ]; then
             gh api "repos/$GH_REPO/pulls/$pr" > "$raw/pull.json"
             gh api --paginate --slurp "repos/$GH_REPO/pulls/$pr/reviews" > "$raw/reviews.json"
@@ -206,7 +213,7 @@ jobs:
           psql -v ON_ERROR_STOP=1 -q -f infra/postgres/ops.sql
 
       # An existing ticket branch can predate isolated eval artifacts. Probe its CLI after checkout;
-      # the default branch's prompt and verdict step must follow the layout that CLI actually writes.
+      # the default branch's prompt must follow the layout that CLI actually writes.
       - name: Detect the ticket branch's evaluation layout
         id: answer_layout
         env:
@@ -215,10 +222,8 @@ jobs:
           check_help=$(uv run --project orchestration bj check --help)
           if grep -q -- '--eval' <<< "$check_help"; then
             echo "answer_dir=answers/$SLUG/eval" >> "$GITHUB_OUTPUT"
-            echo "check_eval=true" >> "$GITHUB_OUTPUT"
           else
             echo "answer_dir=answers/$SLUG" >> "$GITHUB_OUTPUT"
-            echo "check_eval=false" >> "$GITHUB_OUTPUT"
           fi
 
       # A Portal other than the public one, as a secret since its name need not be public. Only the host
@@ -294,44 +299,41 @@ jobs:
             --allowedTools "Read,Grep,Glob,Edit,Write,Bash(uv run *),Bash(pnpm *),Bash(psql *),Bash(set -a *),Bash(set +a *),Bash(. ./.env *),mcp__sqd-portal__*"
             --disallowedTools "Bash(git push *),Bash(gh *),ScheduleWakeup,Monitor,CronCreate"
 
-      # Builds what the reference test reads from the committed code, then runs only that test. A failed build
-      # fails the verdict, since the test would read the tables the model's own loop left. dbt test exits 0
-      # when its selection is empty, and an old run_results.json could hold the model's own run, so the
-      # verdict comes from a fresh file that must name the test.
-      - name: Run the reference test as the verdict
+      # Builds what the reference analysis reads from the committed code, then answers over the eval window.
+      # A failed build fails the verdict, since the analysis would read the tables the model's own loop left.
+      # The verdict is the reference_match check of an answer this step wrote, never one the model wrote, against
+      # the reference the model shipped. The model can reach this step's result too; publish checks that reference
+      # against the scope, and a human's review of the PR is the guard for the rest.
+      - name: Answer over the eval window as the verdict
         id: verdict
-        working-directory: transformation
         env:
           FACTORY: ${{ steps.glue.outputs.dir }}
-          TEST: ${{ steps.scope.outputs.test }}
+          SLUG: ${{ steps.scope.outputs.slug }}
         run: |
-          built=0
-          uv run --project ../orchestration dbt build --select "+$TEST" --exclude-resource-type test --exclude-resource-type unit_test || built=$?
-          if [ "$built" -ne 0 ]; then
-            printf "status=failed\nkind=not_run\ndetail=dbt build of the test's upstream failed\n" | tee -a "$GITHUB_OUTPUT"
+          since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          analysis=$(uv run --project orchestration python -c "import sys, yaml; print((yaml.safe_load(open(sys.argv[1])).get('reference') or {}).get('analysis', ''))" "answers/$SLUG/question.yaml" || true)
+          if [ -z "$analysis" ]; then
+            printf 'status=failed\nkind=not_run\ndetail=answers/%s/question.yaml has no reference\n' "$SLUG" | tee -a "$GITHUB_OUTPUT"
             exit 0
           fi
-          rm -f target/run_results.json
-          uv run --project ../orchestration dbt test --select "tag:reference,$TEST" || true
-          if [ -f target/run_results.json ]; then
-            uv run --project ../orchestration python "$FACTORY/factory.py" verdict target/run_results.json "$TEST" | tee -a "$GITHUB_OUTPUT"
-          else
-            printf 'status=failed\nkind=not_run\ndetail=dbt test wrote no run_results.json\n' | tee -a "$GITHUB_OUTPUT"
+          built=0
+          (cd transformation && BJ_ANALYSES="../answers/$SLUG/analyses" BJ_MACROS="../answers/$SLUG/macros" \
+            uv run --project ../orchestration dbt build --select "+$analysis" --exclude-resource-type test --exclude-resource-type unit_test) || built=$?
+          if [ "$built" -ne 0 ]; then
+            printf "status=failed\nkind=not_run\ndetail=dbt build of the analysis's upstream failed\n" | tee -a "$GITHUB_OUTPUT"
+            exit 0
           fi
-
-      # Older ticket branches write eval results at the root and do not support bj check --eval.
-      # bj check exits 1 when it records a failed check, and 2 when bj answer never wrote the eval answer.
-      - name: Record the verdict in the evaluation answer
-        continue-on-error: true
-        env:
-          SLUG: ${{ steps.scope.outputs.slug }}
-          STATUS: ${{ steps.verdict.outputs.status }}
-          DETAIL: ${{ steps.verdict.outputs.detail }}
-          CHECK_EVAL: ${{ steps.answer_layout.outputs.check_eval }}
-        run: |
-          check_args=()
-          if [ "$CHECK_EVAL" = true ]; then check_args+=(--eval); fi
-          uv run --project orchestration bj check "$SLUG" "${check_args[@]}" reference_match "$STATUS" "$DETAIL; see PR"
+          # The model's own eval answer must not stand in for this step's.
+          rm -f "answers/$SLUG/eval/answer.json"
+          # bj prints why it stopped on stderr; the verdict quotes it when no answer came of the run.
+          uv run --project orchestration bj answer "$SLUG" --eval 2> "$RUNNER_TEMP/bj-answer.err" || true
+          cat "$RUNNER_TEMP/bj-answer.err" >&2
+          # bj answer sets the narrative aside, since new results void it. The model wrote this one for the
+          # same window, so it goes back for the uploaded answer.
+          if [ ! -f "answers/$SLUG/eval/answer.md" ] && [ -f "answers/$SLUG/eval/previous/answer.md" ]; then
+            cp "answers/$SLUG/eval/previous/answer.md" "answers/$SLUG/eval/answer.md"
+          fi
+          uv run --project orchestration python "$FACTORY/factory.py" verdict "answers/$SLUG/eval/answer.json" "$since" --stderr "$RUNNER_TEMP/bj-answer.err" | tee -a "$GITHUB_OUTPUT"
 
       - name: pnpm typecheck
         id: typecheck
@@ -426,10 +428,6 @@ jobs:
       BASE: ${{ github.event.repository.default_branch }}
       BRANCH: ${{ needs.work.outputs.branch }}
       SLUG: ${{ needs.work.outputs.slug }}
-      TEST: ${{ needs.work.outputs.test }}
-      STATUS: ${{ needs.work.outputs.status }}
-      KIND: ${{ needs.work.outputs.kind }}
-      DETAIL: ${{ needs.work.outputs.detail }}
     steps:
       - name: Create the App token
         id: app
@@ -454,6 +452,13 @@ jobs:
         run: |
           cp -R .github/factory "$RUNNER_TEMP/glue"
           echo "dir=$RUNNER_TEMP/glue" >> "$GITHUB_OUTPUT"
+
+      # Only for the reference check below, which needs PyYAML. No cache, and no python-version, which would
+      # make a virtualenv in the checkout.
+      - uses: astral-sh/setup-uv@v6
+        if: needs.work.result == 'success'
+        with:
+          enable-cache: false
 
       - uses: actions/download-artifact@v4
         if: needs.work.result == 'success'
@@ -523,6 +528,35 @@ jobs:
             exit 1
           fi
 
+      # bj checks against the reference the model shipped, and the model could rewrite the work job's check of
+      # it, so the check runs here: the default branch's glue reads the scope comment again and compares it with
+      # the files the patch ships, as data. A difference is a mismatch whatever the work job said, and a check
+      # that cannot run leaves the answer unproven. uv brings the PyYAML that orchestration/uv.lock pins. It runs
+      # from a folder holding only copies of the two files, since it looks for a .venv, a .python-version or a
+      # config in its folder and above, and the checkout holds the model's files now.
+      - name: Check the shipped reference against the scope
+        id: reference
+        if: needs.work.result == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BOT: ${{ needs.claim.outputs.bot }}
+          GLUE: ${{ steps.glue.outputs.dir }}
+        run: |
+          gh api --paginate --slurp "repos/$GH_REPO/issues/$ISSUE/comments" > "$RUNNER_TEMP/comments.json"
+          err="$RUNNER_TEMP/reference.err"
+          shipped="$RUNNER_TEMP/shipped"
+          mkdir -p "$shipped/answers/$SLUG"
+          for name in question.yaml reference.csv; do
+            if [ -f "answers/$SLUG/$name" ]; then cp "answers/$SLUG/$name" "$shipped/answers/$SLUG/"; fi
+          done
+          glue() { (cd "$shipped" && uv run --no-project --no-config --python "$PYTHON_VERSION" --with 'pyyaml==6.0.3' python -I "$GLUE/factory.py" "$@"); }
+          if ! glue extract "$RUNNER_TEMP/comments.json" "$BOT" "$RUNNER_TEMP/scope" > /dev/null 2> "$err" \
+            || ! differs=$(glue reference-check "$RUNNER_TEMP/scope" "answers/$SLUG" 2> "$err"); then
+            printf 'status=failed\nkind=not_run\ndetail=the reference check could not run: %s\n' "$(grep -v '^ *$' "$err" | tail -n 1 | cut -c 1-400)" | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "$differs" ]; then printf '%s\n' "$differs" | tee -a "$GITHUB_OUTPUT"; fi
+
       # The App's bot user signs the commit, so its id goes in the noreply address. A push the branch rejects,
       # because someone pushed to it while the run worked, goes to a human: the run never forces a push.
       - name: Commit and push
@@ -554,6 +588,9 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           TITLE: ${{ github.event.issue.title }}
+          STATUS: ${{ steps.reference.outputs.status || needs.work.outputs.status }}
+          KIND: ${{ steps.reference.outputs.kind || needs.work.outputs.kind }}
+          DETAIL: ${{ steps.reference.outputs.detail || needs.work.outputs.detail }}
           TYPECHECK: ${{ needs.work.outputs.typecheck }}
           PACKAGE_TESTS: ${{ needs.work.outputs.package_tests }}
           DBT_PARSE: ${{ needs.work.outputs.dbt_parse }}
@@ -568,7 +605,7 @@ jobs:
             echo "| Check | Result |"
             echo "|---|---|"
             echo "| Model step | $(tr '\n' ' ' < "$RUNNER_TEMP/out/model.txt" 2>/dev/null || echo unknown) |"
-            echo "| Reference test \`$TEST\` | $STATUS: $DETAIL |"
+            echo "| Reference check \`reference_match\` | $STATUS: $DETAIL |"
             echo "| \`pnpm typecheck\` | $TYPECHECK |"
             echo "| Package tests | $PACKAGE_TESTS |"
             echo "| \`dbt parse\` | $DBT_PARSE |"
@@ -578,7 +615,9 @@ jobs:
             echo
             echo "Build run: $RUN_URL"
           } > "$body"
-          pr=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          # This repo's own PR from the branch into the default branch: a pull request from a fork can carry the
+          # same branch name, and so can one into another branch. Every call below names the PR by its number.
+          pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
           if [ -n "$pr" ]; then
             gh pr edit "$pr" --body-file "$body"
           elif [ "$(gh api "repos/$GH_REPO/compare/$BASE...$BRANCH" --jq .ahead_by)" = 0 ]; then
@@ -586,9 +625,13 @@ jobs:
             echo "nothing=true" >> "$GITHUB_OUTPUT"
             exit 0
           else
-            gh pr create --draft --base "$BASE" --head "$BRANCH" --title "$TITLE" --body-file "$body"
+            url=$(gh pr create --draft --base "$BASE" --head "$BRANCH" --title "$TITLE" --body-file "$body")
+            pr=${url##*/}
           fi
-          labels=$(gh pr view "$BRANCH" --json labels --jq '.labels[].name')
+          case "$pr" in
+            ''|*[!0-9]*) echo "::error::gh did not say which PR it opened"; exit 1 ;;
+          esac
+          labels=$(gh pr view "$pr" --json labels --jq '.labels[].name')
           case "$KIND" in
             passed) want="" ;;
             mismatch) want=reference-mismatch ;;
@@ -596,12 +639,12 @@ jobs:
           esac
           for label in reference-mismatch not-verified; do
             if [ "$label" = "$want" ]; then
-              gh pr edit "$BRANCH" --add-label "$label"
+              gh pr edit "$pr" --add-label "$label"
             elif grep -qx "$label" <<<"$labels"; then
-              gh pr edit "$BRANCH" --remove-label "$label"
+              gh pr edit "$pr" --remove-label "$label"
             fi
           done
-          echo "url=$(gh pr view "$BRANCH" --json url --jq .url)" >> "$GITHUB_OUTPUT"
+          echo "url=$(gh pr view "$pr" --json url --jq .url)" >> "$GITHUB_OUTPUT"
 
       # A failed verdict or a failed repo check means a human must look before the PR is ready for review.
       - name: Report on the ticket
@@ -609,6 +652,9 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           PR_URL: ${{ steps.pr.outputs.url }}
+          STATUS: ${{ steps.reference.outputs.status || needs.work.outputs.status }}
+          KIND: ${{ steps.reference.outputs.kind || needs.work.outputs.kind }}
+          DETAIL: ${{ steps.reference.outputs.detail || needs.work.outputs.detail }}
           NOTHING: ${{ steps.pr.outputs.nothing }}
           CHECKS: ${{ needs.work.outputs.typecheck }} ${{ needs.work.outputs.package_tests }} ${{ needs.work.outputs.dbt_parse }} ${{ needs.work.outputs.pytest }}
         run: |

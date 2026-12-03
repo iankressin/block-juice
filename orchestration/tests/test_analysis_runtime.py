@@ -1,5 +1,6 @@
 """Contracts and actual PostgreSQL snapshot/export behavior, with no provider calls."""
 import csv
+import hashlib
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -217,19 +218,23 @@ def test_loaded_question_hash_survives_edit_while_queries_are_running(tmp_path):
 
 
 def test_all_existing_compiled_analyses_have_complete_declared_lineage():
-    import json
     import os
     from pipeline.analysis.lineage import unknown_lineage
-    from pipeline.cli.answer import compile_analyses
+    from pipeline.cli.answer import compile_analyses, question_paths
+    from pipeline.cli.question import load_question
     if not all(os.environ.get(key) for key in ("WAREHOUSE_HOST", "WAREHOUSE_PORT", "WAREHOUSE_DB", "WAREHOUSE_USER", "WAREHOUSE_PASSWORD", "RAW_SCHEMA", "DBT_SCHEMA")):
         pytest.skip("catalog lineage validation compiles real SQL against disposable WAREHOUSE_* configuration")
-    project = Path(__file__).resolve().parents[2] / "transformation"
-    manifest = json.loads((project / "target" / "manifest.json").read_text())
-    names = [node["name"] for node in manifest["nodes"].values() if node["resource_type"] == "analysis"]
-    compiled, analyses = compile_analyses(project, names, {})
-    assert len(analyses) == len(names) and analyses
-    assert all(compiled["nodes"][uid].get("compiled_code") for uid in analyses)
-    assert unknown_lineage(compiled, analyses) == []
+    repo_root = Path(__file__).resolve().parents[2]
+    project = repo_root / "transformation"
+    slugs = sorted(path.parent.name for path in (repo_root / "answers").glob("*/question.yaml"))
+    assert slugs
+    for slug in slugs:
+        question = load_question(repo_root, slug)
+        with question_paths(project, repo_root / "answers" / slug):
+            compiled, analyses = compile_analyses(project, list(question.analyses), {})
+        assert len(analyses) == len(question.analyses) and analyses, slug
+        assert all(compiled["nodes"][uid].get("compiled_code") for uid in analyses), slug
+        assert unknown_lineage(compiled, analyses) == [], slug
 
 
 def test_lock_backend_on_windows_retries_and_releases(tmp_path, monkeypatch):
@@ -265,8 +270,8 @@ def test_contract_keys_must_name_a_resolved_analysis(tmp_path, contract):
     (folder / "question.yaml").write_text(f"question: Q\n{contract}\n")
     with pytest.raises(BadInput, match="undeclared analyses: typo"):
         load_question(tmp_path, "my-analysis")
-    (folder / "question.yaml").write_text(f"question: Q\n{contract.replace('typo', 'my_analysis')}\n")
-    assert load_question(tmp_path, "my-analysis").analyses == ("my_analysis",)
+    (folder / "question.yaml").write_text(f"question: Q\n{contract.replace('typo', 'headline')}\n")
+    assert load_question(tmp_path, "my-analysis").analyses == ("headline",)
 
 
 def test_lineage_folds_only_unquoted_postgres_identifiers():
@@ -340,3 +345,28 @@ def test_token_eval_requires_explicit_matching_typed_scope_and_preserves_full_de
     save()
     with pytest.raises(BadInput, match="must be integer"):
         load_question(tmp_path, "token-total", "eval_window")
+
+
+def test_a_seed_edit_changes_the_answers_file_hashes():
+    from pipeline.analysis.provenance import authored_files
+
+    model = {"resource_type": "model", "original_file_path": "models/m.sql", "raw_code": "select 1"}
+
+    def seed(checksum):
+        return {"resource_type": "seed", "original_file_path": "seeds/labels.csv", "raw_code": "",
+                "checksum": {"name": "sha256", "checksum": checksum}}
+
+    first, second = authored_files([model, seed("aaa")]), authored_files([model, seed("bbb")])
+    assert (first["seeds/labels.csv"], second["seeds/labels.csv"]) == ("aaa", "bbb")
+    assert first["models/m.sql"] == second["models/m.sql"] == hashlib.sha256(b"select 1").hexdigest()
+
+
+def test_only_a_node_with_a_file_and_its_code_gets_a_file_hash():
+    from pipeline.analysis.provenance import authored_files
+
+    model = {"resource_type": "model", "original_file_path": "models/m.sql", "raw_code": "select 1"}
+    # A source missing from the manifest comes as None, a source's yml has no raw_code, and an
+    # ephemeral node can lack a file path.
+    skipped = [None, {}, {"resource_type": "model", "raw_code": "select 2"},
+               {"resource_type": "source", "original_file_path": "models/staging/_sources.yml"}]
+    assert authored_files([*skipped, model]) == {"models/m.sql": hashlib.sha256(b"select 1").hexdigest()}

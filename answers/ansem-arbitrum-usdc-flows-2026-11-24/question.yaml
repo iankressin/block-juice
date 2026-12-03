@@ -68,19 +68,29 @@ inputs:
     mart: tokens
 marts: [erc20_wallet_flows, tokens]
 analyses:
-  - ansem_arbitrum_usdc_flows_2026_11_24
-  - ansem_arbitrum_usdc_flows_2026_11_24_by_wallet
-  - ansem_arbitrum_usdc_flows_2026_11_24_by_flow
-  - ansem_arbitrum_usdc_flows_2026_11_24_by_sender
+  - headline
+  - by_wallet
+  - by_flow
+  - by_sender
 expected_columns:
-  ansem_arbitrum_usdc_flows_2026_11_24: [receiving_wallet_net_usdc]
-  ansem_arbitrum_usdc_flows_2026_11_24_by_wallet: [wallet, inflows, usdc_in, outflows, usdc_out, usdc_net,
+  headline: [receiving_wallet_net_usdc]
+  by_wallet: [wallet, inflows, usdc_in, outflows, usdc_out, usdc_net,
     net_base_units]
-  ansem_arbitrum_usdc_flows_2026_11_24_by_flow: [wallet, direction, transaction_hash, log_index, value,
+  by_flow: [wallet, direction, transaction_hash, log_index, value,
     block_number, block_timestamp, counterparty, usdc]
-  ansem_arbitrum_usdc_flows_2026_11_24_by_sender: [period, counterparty, sender_kind, inflows, usdc,
+  by_sender: [period, counterparty, sender_kind, inflows, usdc,
     first_at, last_at]
 grain:
-  ansem_arbitrum_usdc_flows_2026_11_24_by_wallet: [wallet]
-  ansem_arbitrum_usdc_flows_2026_11_24_by_flow: [wallet, direction, transaction_hash, log_index]
-  ansem_arbitrum_usdc_flows_2026_11_24_by_sender: [period, counterparty]
+  by_wallet: [wallet]
+  by_flow: [wallet, direction, transaction_hash, log_index]
+  by_sender: [period, counterparty]
+reference:
+  analysis: by_flow
+  key: [wallet, direction, transaction_hash, log_index]
+  value: value
+  tolerance: {kind: absolute, value: 0}
+  oracle: >-
+    Every native USDC Transfer log into or out of the six listed Arbitrum wallets, with its direction and
+    raw value, on Arbitrum blocks 527033527 to 527106194 (2026-11-24T06:00:00Z to 2026-11-24T11:39:06Z).
+    From Dune query 9193713 (https://dune.com/queries/9193713) over erc20_arbitrum.evt_transfer, with
+    totals checked by query 9193717.

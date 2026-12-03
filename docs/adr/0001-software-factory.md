@@ -3,6 +3,8 @@
 Date: 2026-11-09
 Status: Accepted
 
+`docs/plans/2026-11-17-answer-isolation-4-reference-and-affected.md` moved the reference out of dbt: it now lives in `answers/<slug>/reference.csv`, and `bj answer --eval` checks it. The text below is the original record.
+
 ## Context
 
 BlockJuice is built by one person. A new analysis arrives as a requirement in plain words, such as "the most profitable wallets on Aave last month", and becomes a pipeline: a source or two, dbt models, an analysis, a schedule. The bottleneck is hands at the keyboard, not ideas.
@@ -19,7 +21,7 @@ We run a software factory, in the sense of the software-factory skill: tasks who
 
 | Slot | Product |
 |---|---|
-| Ticket tracker | GitHub Issues. An "Analysis" issue form files tickets and applies the `scope` label. |
+| Ticket tracker | GitHub Issues. An "Analysis" issue form files tickets and applies the `needs-triage` label. |
 | Ticket source | The form, filled by a human. |
 | Git host | GitHub. Runs act as a GitHub App installed on this repo only. |
 | Orchestrator | GitHub Actions on `issues: labeled`. One concurrency group per ticket, queued, never cancelled. |
@@ -29,9 +31,9 @@ We run a software factory, in the sense of the software-factory skill: tasks who
 
 ### Tasks
 
-**Scope run.** Trigger: the `scope` label, applied by the form on filing or by a human to run it again. The run removes the label as its first write, which claims the ticket. It reads the ticket, picks an eval window of a day or a few thousand blocks, and computes the reference answer from an oracle independent of SQD Portal: the protocol's own API first, then Dune, then block-pinned RPC reads. Portal MCP is the fallback, and the comment says so when it is used, since the pipeline reads Portal too and the check then covers the transformation only. The run estimates the full window's load, looks for near-duplicate tickets, and posts one comment. It writes nothing else and triggers nothing. A human re-enters by editing the ticket, replying, and relabelling.
+**Scope run.** Trigger: the `scope` label, applied by the repository owner. The same label from anyone else starts nothing. The run removes the label as its first write, which claims the ticket. It reads the ticket, picks an eval window of a day or a few thousand blocks, and computes the reference answer from an oracle independent of SQD Portal: the protocol's own API first, then Dune, then block-pinned RPC reads. Portal MCP is the fallback, and the comment says so when it is used, since the pipeline reads Portal too and the check then covers the transformation only. The run estimates the full window's load, looks for near-duplicate tickets, and posts one comment. It writes nothing else and triggers nothing. A human re-enters by editing the ticket, replying, and relabelling.
 
-**Build run.** Trigger: the `ready-for-agent` label, applied by a human only. The run removes the label to claim the ticket. When a `factory/<issue>-<slug>` branch exists it resumes there and reads the PR's review comments. It drives the bj skill with the ticket and the scope comment as input, loads the eval window only, and ships the reference as a seed with a dbt test. Typecheck, the package tests and `dbt parse` run before any push. After the first mismatch it makes at most three fix attempts. It opens a draft PR with the answer and the comparison table in the body. On failure the PR still opens, labelled `reference-mismatch` when the test ran and failed or `not-verified` when it produced no valid comparison, and the ticket gets `ready-for-human`. A human always merges. Nothing retries on its own, and review comments trigger nothing.
+**Build run.** Trigger: the `ready-for-agent` label, applied by the repository owner only. The run removes the label to claim the ticket. When a `factory/<issue>-<slug>` branch exists it resumes there and reads the PR's review comments. It drives the bj skill with the ticket and the scope comment as input, loads the eval window only, and ships the reference as a seed with a dbt test. Typecheck, the package tests and `dbt parse` run before any push. After the first mismatch it makes at most three fix attempts. It opens a draft PR with the answer and the comparison table in the body. On failure the PR still opens, labelled `reference-mismatch` when the test ran and failed or `not-verified` when it produced no valid comparison, and the ticket gets `ready-for-human`. A human always merges. Nothing retries on its own, and review comments trigger nothing.
 
 The pipeline is the deliverable, verified on the eval window: a day or a few thousand blocks, however long the ticket's window is, small enough to load through the public Portal on a shared runner in minutes. The full-window answer runs on the operator's own warehouse after the merge. Scans that do not shrink with the window, such as a factory pattern's pool discovery from a token's first pool, are the exception the scope run must estimate and name.
 

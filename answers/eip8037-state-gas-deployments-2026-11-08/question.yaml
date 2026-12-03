@@ -45,18 +45,33 @@ inputs:
     mart: deployment_state_gas
 marts: [deployment_state_gas]
 analyses:
-  - eip8037_state_gas_deployments_2026_11_08
-  - eip8037_state_gas_deployments_2026_11_08_by_threshold
-  - eip8037_state_gas_deployments_2026_11_08_distribution
-  - eip8037_state_gas_deployments_2026_11_08_wildcat
+  - headline
+  - by_threshold
+  - distribution
+  - wildcat
 expected_columns:
-  eip8037_state_gas_deployments_2026_11_08: [deployments_above_60m_gas_limit]
-  eip8037_state_gas_deployments_2026_11_08_by_threshold: [threshold_gas, deployments_above, deployments,
+  headline: [deployments_above_60m_gas_limit]
+  by_threshold: [threshold_gas, deployments_above, deployments,
     share_above]
-  eip8037_state_gas_deployments_2026_11_08_distribution: [deployments, creates, new_accounts, code_bytes,
+  distribution: [deployments, creates, new_accounts, code_bytes,
     new_slots, min_state_gas, median_state_gas, p90_state_gas, p99_state_gas, max_state_gas, eip7702_transactions]
-  eip8037_state_gas_deployments_2026_11_08_wildcat: [tx_hash, block_number, from_address, to_address,
+  wildcat: [tx_hash, block_number, from_address, to_address,
     sighash, creates, new_accounts, code_bytes, new_slots, state_gas, above_60m_gas_limit]
 grain:
-  eip8037_state_gas_deployments_2026_11_08_by_threshold: [threshold_gas]
-  eip8037_state_gas_deployments_2026_11_08_wildcat: [tx_hash]
+  by_threshold: [threshold_gas]
+  wildcat: [tx_hash]
+reference:
+  analysis: by_threshold
+  key: [threshold_gas]
+  value: deployments_above
+  tolerance: {kind: absolute, value: 0}
+  oracle: >-
+    Ethereum contract-deployment transactions whose EIP-8037 state gas,
+    1530 * (120 * new_accounts + code_bytes + 64 * new_slots), is strictly above each threshold, on
+    Ethereum blocks 26366424 to 26369413 (2026-11-08T00:00:00Z to 2026-11-08T10:00:00Z), from the rpc
+    oracle: an Ethereum archive RPC, trace_block per block for successful create traces (no error on the
+    create or any ancestor frame; code length from result.code), then trace_replayTransaction [stateDiff]
+    per deployment transaction for new slots (zero to nonzero by from/to value) and new accounts (create
+    address not existing before the transaction). Scripts .factory/oracle.py and .factory/summarize.py of
+    the scope run; 20 of 20 sampled transactions matched debug_traceTransaction prestateTracer diffMode
+    and eth_getCode.

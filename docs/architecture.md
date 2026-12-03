@@ -34,7 +34,7 @@ A call source, `evm-erc20-metadata`, reads each token's `name()`, `symbol()` and
 .
 ├── .claude/skills/blockjuice/  # the skill: SKILL.md routes to workflows/ and references/
 ├── .github/workflows/ci.yml    # CI: typecheck and tests per layer, dbt against a throwaway Postgres, compose config
-├── answers/<slug>/             # one answer per question: question.yaml in git; answer.json, answer.md, results/ stay local
+├── answers/<slug>/             # one answer per question: question.yaml, analyses/ and macros/ in git; answer.json, answer.md, results/ stay local
 ├── catalog/protocols/<name>/   # contracts, events and ABIs of a protocol, proven on real logs
 ├── catalog/vendors/<name>/     # endpoints, limits and fields of an off-chain data API, proven on real replies
 ├── docker-compose.yml          # includes infra/docker-compose.yml; run docker compose here
@@ -61,7 +61,6 @@ A call source, `evm-erc20-metadata`, reads each token's `name()`, `symbol()` and
 │               ├── source.ts   # the Source definition
 │               └── index.ts    # entry point: runSource(source)
 ├── transformation/             # dbt project (profiles.yml lives here)
-│   ├── analyses/               # one or more dbt analyses per answer
 │   └── models/
 │       ├── staging/<source>/   # sources yml + stg_ models, one folder per source
 │       ├── intermediate/<pipeline>/
@@ -212,15 +211,15 @@ Ingestion code logs through the pino `logger` from `@ingestion/lib`, never `cons
 
 ## Add a source
 
-`uv run --project orchestration bj new-source <source> <table> --like <package>` does steps 1 to 3 from a copy of `ingestion/sources/<package>/`. From an `evm-*` package it creates `evm-<table>/` with only `chains/<source>/`, copying that chain's settings or another chain's settings when no matching folder exists. Then edit the copied `src/`, `addresses.json` and the staging stub. Reading the source from a mart, and scheduling that mart in `PIPELINES`, stay hand steps: see [Add a pipeline](#add-a-pipeline), and `## Adding a chain` in [transformation/README.md](../transformation/README.md). By hand:
+`uv run --project orchestration bj new-source <source> <table> --like <package>` does steps 1 to 3 from a copy of `ingestion/sources/<package>/`. From an `evm-*` package it creates `evm-<table>/` with only `chains/<source>/`, copying that chain's settings or another chain's settings when no matching folder exists. Then edit the copied `src/`, `addresses.json` and the staging stub. Reading the source from a mart stays a hand step: see [Add a pipeline](#add-a-pipeline), and `## Adding a chain` in [transformation/README.md](../transformation/README.md). By hand:
 
 1. Copy a suitable package to `ingestion/sources/<source>-<table>/` (underscores in the table name become hyphens), rename the package to `@ingestion/<source>-<table>`, edit `src/source.ts`, and run `pnpm install` in `ingestion/`. The source adds its own dependencies (API client, schemas) to its own `package.json`; code that several sources share goes in `lib/`. Chain-specific settings belong with the package under `chains/<chain>/` for `evm-*` sources; shared chain clients live in `lib/src/<chain>/`, whose `index.ts` and `lib/package.json` define the public `@ingestion/lib/<chain>` entry point.
-2. Add `transformation/models/staging/<source>/` with a sources yml and the `stg_` models.
+2. Add `transformation/models/staging/<source>/` with a sources yml and the `stg_` models. `bj new-source` writes the yml as `_<source>__<table>__sources.yml`, one file per table, and edits no existing yml.
 3. Run `pnpm generate-sources` in `ingestion/`. It rewrites `ingestion/sources.json`, the list of the `name` and `table` every package exports from `src/source.ts`, with the package's folder. Dagster builds its `SOURCES` from that file, so nothing lists the sources by hand, and the orchestration tests fail while the file is stale.
 
 The dbt source name and table name must match the `name` and `table` the source exports. Dagster keys each dbt source as `[source, table]`, and the ingestion asset uses the same key, so Dagster links them. A test names any pair that drifts.
 
-To load ERC-20 transfers on another EVM chain, extend `evm-erc20-transfers` instead of copying it: add `chains/<chain>/` with a `.env.example` that sets `PORTAL_URL` and `START_BLOCK` and an `addresses.json` with `tokens`, run `pnpm generate-sources` in `ingestion/`, add `transformation/models/staging/<chain>/` like `staging/base/`, and add an `int_<chain>_erc20_transfers` branch to the `erc20_transfers` mart. The generator calls the package's `forChain(chain)` once per folder in `chains/` and records that folder as the entry's `settings` in `sources.json`, where `bj coverage` and `bj doctor` find it; Dagster passes the chain to the run as `CHAIN`. `loadEnv` reads the environment first, then `chains/<chain>/.env`, its `.env.example` and the package `.env`, ignoring any file's `CHAIN`. `evm-address-code`, `evm-erc20-metadata`, `evm-eth-balances` and `evm-erc20-balances` take a new chain the same way, with `EVM_RPC_URL` in its `chains/<chain>/.env.example`. The `evm-uniswap-v2`, `-v3` and `-v4` packages also take a chain folder: it holds `PORTAL_URL`, `POOLS_START_BLOCK`, `START_BLOCK` and `FACTORY_DB`, and the chain's factory or PoolManager is configured in `src/source.ts`.
+To load ERC-20 transfers on another EVM chain, extend `evm-erc20-transfers` instead of copying it: add `chains/<chain>/` with a `.env.example` that sets `PORTAL_URL` and `START_BLOCK` and an `addresses.json` with `tokens`, run `pnpm generate-sources` in `ingestion/`, add `transformation/models/staging/<chain>/` like `staging/base/`, and add an `int_<chain>_erc20_transfers` branch to the `erc20_transfers` mart. The generator calls the package's `forChain(chain)` once per folder in `chains/` and records that folder as the entry's `settings` in `sources.json`, where `bj coverage` and `bj doctor` find it; Dagster passes the chain to the run as `CHAIN`. `loadEnv` reads the environment first, then the load scope's `.env` and `.env.example` (when `SOURCE_SCOPE` is set), then `chains/<chain>/.env`, its `.env.example` and the package `.env`, ignoring any file's `CHAIN`. A source that reads `settingsFolder(chain)` also loads each `scopes/<name>/` folder of its settings folder, after its standing run, with a cursor of its own. `evm-address-code`, `evm-erc20-metadata`, `evm-eth-balances` and `evm-erc20-balances` take a new chain the same way, with `EVM_RPC_URL` in its `chains/<chain>/.env.example`. The `evm-uniswap-v2`, `-v3` and `-v4` packages also take a chain folder: it holds `PORTAL_URL`, `POOLS_START_BLOCK`, `START_BLOCK` and `FACTORY_DB`, and the chain's factory or PoolManager is configured in `src/source.ts`.
 
 A **call source** makes calls, such as RPC reads at one block, and its `src/source.ts` exports a `Source`. Before its first run, check that:
 
@@ -237,7 +236,7 @@ A **stream source** reads blocks through a [Pipes](https://docs.sqd.dev/en/sdk/p
 A pipeline is the models in `transformation/models/marts/<pipeline>/` and every asset they read from, ingestion included. Each pipeline runs as its own Dagster job, on its own schedule.
 
 1. Add the pipeline's output models to `transformation/models/marts/<pipeline>/`, and any models that only it reads to `transformation/models/intermediate/<pipeline>/`. Staging models stay in `staging/<source>/`, because any pipeline can read them.
-2. Add the pipeline's name and cron schedule to `PIPELINES` in `orchestration/pipeline/schedules.py`.
+2. Nothing to schedule: the folder is the pipeline, and it runs at 06:00 UTC daily. Add an entry to `CRON_OVERRIDES` in `orchestration/pipeline/schedules.py` only for another time.
 3. Materialize the pipeline once and confirm its checks pass. In Dagster, open **Automation → Schedules**, enable its schedule and verify the next tick. Creating a schedule or manually materializing the pipeline does not enable it.
 
 If the pipeline reads a new source, also follow [Add a source](#add-a-source). Two pipelines that read the same source each run it. The orchestration tests fail when an asset belongs to no scheduled pipeline.

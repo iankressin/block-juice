@@ -2,10 +2,12 @@
 
 import csv
 import json
+import os
 import shutil
 import subprocess
 from collections import Counter
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +17,7 @@ from typing import Any
 from dbt.cli.main import dbtRunner, dbtRunnerResult
 from dbt.version import __version__ as dbt_version
 
+from pipeline.analysis.reference import reference_check
 from pipeline.analysis.store import RunStore, answer_lock
 from pipeline.analysis.domain import Input, LastRun, Result, Check, jsonable, cell_text, headline
 from pipeline.cli import BadInput, coverage, require_env, utc_iso
@@ -125,6 +128,61 @@ def coverage_check(
     return Check("coverage", passed, "; ".join(details))
 
 
+def coverage_var(inputs: Iterable[SourceInput], coverages: dict[str, Coverage]) -> dict[str, dict[str, Any]]:
+    """var('coverage') for the dbt tests: per stream source, what its recorded loads prove for the
+    inputs' own filter, as coverage_check reads them. Inputs that share a source take the narrowest
+    filter that holds each one's: the keys they all name, with every value any of them names."""
+    grouped: dict[str, list[SourceInput]] = {}
+    for i in inputs:
+        grouped.setdefault(i.source, []).append(i)
+    var = {}
+    for source, group in grouped.items():
+        keys = set.intersection(*(set(i.filter) for i in group))
+        wanted = {key: sorted({value for i in group for value in i.filter[key]}) for key in sorted(keys)}
+        var[source] = coverages[source].proven(wanted, all_wallets=any(i.all_wallets for i in group))
+    return var
+
+
+def loaded_check(inputs: Iterable[SourceInput], coverages: dict[str, Coverage]) -> Check:
+    """Lists each stream input's recorded loads. Fails when a filter narrowed a load, when none is
+    recorded, or when blocks were loaded before coverage was recorded, unless the input sets allow_narrowed."""
+    details, passed = [], True
+    for i in inputs:
+        records = coverages[i.source].evidence or ()
+        if not records:
+            ending = (", which the input allows" if i.allow_narrowed
+                      else "; backfill the source with a new SOURCE_BACKFILL_ID, or set allow_narrowed: true on the input")
+            passed = passed and i.allow_narrowed
+            details.append(f"{i.source}: loaded rows only; no recorded load, so its filter is unknown{ending}")
+            continue
+        narrowed = sorted({k for r in records for k in r["config"]["filter"] if k in r["config"]["unrestricted"]})
+        loads = "; ".join(
+            f"{', '.join(f'{k} ({len(v)})' for k, v in sorted(r['config']['filter'].items())) or 'no filter'}"
+            f" from block {r['config']['startBlock']}, blocks {r['first']}-{r['last']}"
+            f"{'' if r['verified'] else ' (unverified)'}"
+            for r in records
+        )
+        ending = ""
+        if narrowed:
+            keys = ", ".join(narrowed)
+            ending = (f"; narrowed by {keys}, which the input allows" if i.allow_narrowed
+                      else f"; narrowed by {keys}; set allow_narrowed: true on the input when the question is about whatever is loaded")
+            passed = passed and i.allow_narrowed
+        # A first record that starts above its startBlock continues a legacy cursor: the rows below it
+        # were loaded under a filter nobody recorded.
+        start = min(r["config"]["startBlock"] for r in records)
+        first = min(r["first"] for r in records)
+        if first > start:
+            gap = f"; blocks {start}-{first - 1} were loaded before coverage was recorded"
+            ending += (f"{gap}, which the input allows" if i.allow_narrowed
+                       else f"{gap}, so their filter is unknown; backfill the source with a new SOURCE_BACKFILL_ID, "
+                            "or set allow_narrowed: true on the input")
+            passed = passed and i.allow_narrowed
+        noun = "load" if len(records) == 1 else "loads"
+        details.append(f"{i.source}: loaded rows only; {len(records)} recorded {noun}: {loads}{ending}")
+    return Check("coverage", passed, "; ".join(details))
+
+
 def answer_document(
     question: Question,
     answered_at: datetime,
@@ -172,6 +230,25 @@ def dbt(project: Path, *args: str) -> dbtRunnerResult:
     return dbtRunner().invoke([*args, "--project-dir", str(project), "--profiles-dir", str(project), *DBT_FLAGS])
 
 
+@contextmanager
+def question_paths(project: Path, folder: Path) -> Iterator[None]:
+    """Point dbt at one answer's analyses and macros, as paths from the dbt project, and restore the environment after."""
+    names = {
+        "BJ_ANALYSES": Path(os.path.relpath(folder / "analyses", project)).as_posix(),
+        "BJ_MACROS": Path(os.path.relpath(folder / "macros", project)).as_posix(),
+    }
+    before = {name: os.environ.get(name) for name in names}
+    os.environ.update(names)
+    try:
+        yield
+    finally:
+        for name, value in before.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def dbt_error(result: dbtRunnerResult) -> str:
     if result.exception is not None:
         message = str(result.exception)
@@ -197,8 +274,8 @@ class Event:
 
 def upstream_tests(manifest: dict, analysis_ids: Sequence[str]) -> dict[str, list[str]]:
     """Each data test on a model or source above the marts the analyses read, with the marts it sits
-    above. The marts' own tests are left out, as are tests tagged `coverage` or `reference`, which
-    run_dbt_tests selects or excludes by tag, and unit tests, which check code the marts' build ran."""
+    above. The marts' own tests are left out, as are tests tagged `coverage`, which
+    run_dbt_tests selects by tag, and unit tests, which check code the marts' build ran."""
     nodes = manifest["nodes"]
     marts = {p for a in analysis_ids for p in nodes[a]["depends_on"]["nodes"] if p.startswith("model.")}
     above: dict[str, set[str]] = {}
@@ -213,7 +290,7 @@ def upstream_tests(manifest: dict, analysis_ids: Sequence[str]) -> dict[str, lis
     tests = {}
     for unique_id, node in nodes.items():
         parents = set(node["depends_on"]["nodes"]) if node.get("resource_type") == "test" else set()
-        if not parents or parents & marts or {"coverage", "reference"} & set(node.get("tags", [])):
+        if not parents or parents & marts or "coverage" in node.get("tags", []):
             continue
         fed = set().union(*(above.get(parent, set()) for parent in parents))
         if fed:
@@ -269,25 +346,22 @@ def dagster_history(manifest: dict, tests: dict[str, list[str]]) -> tuple[dict[s
 
 
 def run_dbt_tests(
-    project: Path, names: Sequence[str], coverages: dict[str, Coverage], upstream: Sequence[str] = (), parameters=None
+    project: Path, names: Sequence[str], coverage: dict[str, dict[str, Any]], upstream: Sequence[str] = (), parameters=None
 ) -> Check:
     """The dbt tests on the marts the analyses read, the tests tagged `coverage` upstream of them, and
     `upstream`: the other tests above the marts that have not passed since the marts were built (stale_tests).
     The rest passed in the runs that built the marts, and a pipeline's dbt build skips what sits downstream
     of a failure. Tests tagged `coverage`, such as tests/erc20_transfers_match_balances.sql, reconcile
     history with state over what each stream source loaded, which only bj answer passes, in
-    var('coverage'); in a build they compare nothing, so bj answer always runs them.
-    Tests tagged `reference` are left out: dbt's eager selection would pull in every factory ticket's
-    reference test that shares a mart with the analysis, over windows this warehouse may not hold."""
-    loaded = {name: c.to_json() for name, c in coverages.items()}
+    var('coverage') (coverage_var); in a build they compare nothing, so bj answer always runs them."""
     values = dict(parameters or {})
-    if loaded:
-        values["coverage"] = loaded
+    if coverage:
+        values["coverage"] = coverage
     variables = ("--vars", json.dumps(values)) if values else ()
     selection = [selector for name in names for selector in (f"1+{name}", f"+{name},tag:coverage")]
     selection += list(upstream)
     with TemporaryDirectory(prefix="bj-dbt-check-") as target:
-        result = dbt(project, "test", "--select", *selection, "--exclude", "tag:reference", *variables,
+        result = dbt(project, "test", "--select", *selection, *variables,
                      "--target-path", target, "--log-path", str(Path(target) / "logs"))
     if result.exception is not None:
         raise BadInput(f"dbt test could not run: {dbt_error(result)}")
@@ -313,7 +387,8 @@ def git(repo_root: Path, *args: str) -> str | None:
 def provenance(repo_root: Path) -> dict[str, Any]:
     # Generated answers do not make the code dirty, but the authored question specifications do.
     status = git(repo_root, "status", "--porcelain", "--", ".", ":(exclude)answers")
-    questions = git(repo_root, "status", "--porcelain", "--", ":(glob)answers/*/question.yaml")
+    questions = git(repo_root, "status", "--porcelain", "--", ":(glob)answers/*/question.yaml",
+                    ":(glob)answers/*/analyses/**", ":(glob)answers/*/macros/**", ":(glob)answers/*/reference.csv")
     return {
         "git_sha": git(repo_root, "rev-parse", "HEAD"),
         "git_dirty": bool(status or questions) if status is not None and questions is not None else None,

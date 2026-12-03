@@ -32,15 +32,15 @@ A question these cannot answer, such as a past balance, a token price or a chain
 
 2. **Scope and answer.** Follow steps 1 to 4 of [answer.md](answer.md): write `question.yaml`, write the analyses, run `bj answer <slug>`. A report asks three things of the analyses:
    - The first analysis returns the headline as one row of one column. It becomes the report's value.
-   - The second analysis, `<name>_by_<thing>.sql`, holds the breakdown the spreadsheet shows: one row per wallet, asset, transfer or trade.
-   - Units are converted in SQL and named in the column, such as `eth`, with the base units in a column beside them, as `tracked_wallets_eth_by_wallet.sql` does.
+   - The second analysis, such as `by_wallet.sql`, holds the breakdown the spreadsheet shows: one row per wallet, asset, transfer or trade.
+   - Units are converted in SQL and named in the column, such as `eth`, with the base units in a column beside them, as `by_wallet.sql` does.
 
    `bj answer` reads the warehouse in a read-only session and writes only `answers/<slug>/`.
 
 3. **Check freshness.** The `freshness` detail in `answer.json` says when each input last loaded. Hold it against the user's as-of:
    - A report about "now" built on a load from days ago either says so in `answer.md` or loads newer data first: `bj run <pipeline>` (`balances`, `transfers` or `dex`), then rerun step 4 of [answer.md](answer.md). The new `bj answer` drops the recorded `cross_check`, so record it again for a history input. A failed run leaves the last good load in place; say how old it is.
    - A window over `erc20_transfers` or `dex_trades` needs coverage: `bj coverage <chain>.<table>` shows what each source has loaded, and the `coverage` check fails when the window is outside it. [history-source.md](history-source.md) says how to extend it.
-   - Dagster runs each pipeline on the cron in `PIPELINES` in `orchestration/pipeline/schedules.py`. The run log, `ops.ingestion_runs`, holds every run, and http://localhost:3000 shows them while `bj dev` is running.
+   - Dagster runs each pipeline on `DEFAULT_CRON`, or the entry in `CRON_OVERRIDES`, in `orchestration/pipeline/schedules.py`. The run log, `ops.ingestion_runs`, holds every run, and http://localhost:3000 shows them while `bj dev` is running.
 
 4. **Write the answer.** Step 6 of [answer.md](answer.md). The report is built from `answer.md`, so what the reader sees as the method and the as-of comes from there: the sentence with the number and its unit, "How it was counted" with the definitions in plain words, and "The data" with the marts as `analytics.<mart>`, the chains, the blocks or times, and when each input last loaded, copied from `answer.json`. Copy every number from `answer.json` and the CSVs; never retype or round them differently.
 
