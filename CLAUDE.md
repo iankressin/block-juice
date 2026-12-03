@@ -18,6 +18,7 @@ Run these from the repo root. None needs a `cd`.
 - dbt reads the warehouse settings from the environment and has no defaults, so export `.env` first: `set -a && . ./.env && set +a && uv run --project orchestration dbt parse --project-dir transformation --profiles-dir transformation`
 - pytest: `uv run --project orchestration pytest orchestration/tests/<file>.py`, or leave out the path to run all. It needs `transformation/target/manifest.json`, which `bj install` or `dbt parse` writes, and the pnpm packages, since one test runs `generate-sources`. Run it without `.env` exported unless you want the Postgres tests to use that server (`orchestration/CLAUDE.md`).
 - `uv run --project orchestration bj questions --check` checks that each analysis belongs to exactly one question. It needs no warehouse.
+- `uv run --project orchestration bj questions --affected <ref>` prints each file changed since `<ref>` with the answers built from it. After you change a mart, a seed or a macro, run it, and rerun `bj answer <slug> --eval` for each answer it lists with a reference. It needs no warehouse. CI prints it on each pull request.
 - `uv run --project orchestration bj --help` lists the CLI. `bj` loads `.env` itself.
 - `uv run --project orchestration bj demo` runs synthetic raw rows from `examples/balances/` through the balance models to a checked answer and a report. It needs Docker, starts its own throwaway Postgres and leaves your warehouse alone.
 - Leave `bj dev` to the user: it runs Dagster in the foreground.
@@ -26,6 +27,7 @@ A change is done when the checks for each layer it touches pass:
 
 - `ingestion/`: the typecheck and the tests of each package you changed.
 - `transformation/`: `dbt parse`, plus `bj questions --check` when you touch an analysis or a `question.yaml`. With a warehouse up, build what you changed with `bj run <pipeline> --select <model>`, which also runs its tests. When you add or change a model, a unit test must catch a bug planted in it: run `uv run --project orchestration python transformation/planted_bugs.py --changed-since origin/main` with `.env` exported (`docs/planted-bugs.md`).
+- `answers/`: `bj questions --check`, and compile the answer you changed as CI does. From `transformation/`, with `.env` exported, run `BJ_ANALYSES=../answers/<slug>/analyses BJ_MACROS=../answers/<slug>/macros uv run --project ../orchestration dbt compile --select <its analyses>`. A plain `dbt parse` reads no analysis.
 - `orchestration/`, or a new or renamed source, pipeline or analysis: pytest. The tests that tie the layers together live there.
 
 CI (`.github/workflows/ci.yml`) runs the same checks on every pull request. It also builds every model on empty raw tables, so each dbt unit test runs there (`transformation/CLAUDE.md`).
@@ -36,9 +38,9 @@ CI (`.github/workflows/ci.yml`) runs the same checks on every pull request. It a
 - **Beside the raw tables** sit `_dead_letters` (failed calls waiting for a retry), `_checkpoints` (call-source progress) and Pipes' cursor table `_sync`.
 - **Models.** `transformation/models/staging/<name>/` reads each raw table through `source('<name>', '<table>')` into the view `stg_<name>__<table>`. `intermediate/<pipeline>/` holds joins and rules, and `marts/<pipeline>/` holds the tables that questions read. All of them build in the `analytics` schema (`DBT_SCHEMA`).
 - **Dagster.** `orchestration/pipeline/definitions.py` makes one asset per entry in `ingestion/sources.json`, keyed `[<name>, <table>]`, the key dbt gives the matching source, which is how Dagster links the two. Every dbt model is an asset keyed by its name (`pipeline/assets/`). Each ingestion asset has a `no_dead_letters` check.
-- **Pipelines.** A pipeline is a `marts/<pipeline>/` folder plus its entry in `PIPELINES` in `orchestration/pipeline/schedules.py`. Its job builds those marts and everything upstream of them, ingestion included.
+- **Pipelines.** A pipeline is a `marts/<pipeline>/` folder; `orchestration/pipeline/schedules.py` reads `PIPELINES` from those folders, each on `DEFAULT_CRON` (06:00 UTC daily) unless `CRON_OVERRIDES` names it. Its job builds those marts and everything upstream of them, ingestion included.
 - **Run log.** `infra/postgres/ops.sql` creates the `ops` schema. `runSource` writes one row per source run to `ops.ingestion_runs`; after each Dagster dbt build, `pipeline/run_log.py` writes `ops.dbt_invocations` and `ops.dbt_node_runs`. The view `ops.pipeline_runs` ties them together by Dagster run.
-- **Questions.** `answers/<slug>/question.yaml` names the analyses (`transformation/analyses/<name>.sql`), the window and the inputs; `.claude/skills/blockjuice/references/question-spec.md` lists its keys. `bj answer <slug>` (`pipeline/cli/answer.py` and `pipeline/analysis/`) compiles the analyses with the window, checks the inputs (mart tests, coverage, dead letters, freshness) and writes `answer.json` and `results/`. The author writes `answer.md`, and `bj report` builds `reports/`. With `--eval`, `bj answer` writes to `eval/` instead.
+- **Questions.** `answers/<slug>/question.yaml` names the analyses (`answers/<slug>/analyses/<name>.sql`), the window and the inputs; `.claude/skills/blockjuice/references/question-spec.md` lists its keys. `bj answer <slug>` (`pipeline/cli/answer.py` and `pipeline/analysis/`) compiles the analyses with the window, checks the inputs (mart tests, coverage, dead letters, freshness) and writes `answer.json` and `results/`. The author writes `answer.md`, and `bj report` builds `reports/`. With `--eval`, `bj answer` writes to `eval/` instead.
 - **Catalog.** `catalog/protocols/<name>/` holds a protocol's contracts, events and ABIs (`protocol.yaml`, `NOTES.md`, `abis/`), each proven on a real transaction. `catalog/vendors/<name>/` does the same for an off-chain API. Sources and dbt unit tests take their facts from here.
 - **CLI.** One module per command in `orchestration/pipeline/cli/`.
 
@@ -48,7 +50,7 @@ CI (`.github/workflows/ci.yml`) runs the same checks on every pull request. It a
 
 - Sources extract and load only. Joins, sign rules, buy or sell, units, prices and aggregation all belong in dbt, so a wrong rule is fixed in SQL and rebuilt without fetching anything again.
 - Each protocol version on each chain gets its own source and raw table. Marts union the per-version models.
-- Keep pipelines token-agnostic. The token a question is about lives in configuration: a source's `addresses.json`, the dbt `token` var, or a question's `parameters.token`. It never appears in code, model names or catalog prose.
+- Keep pipelines token-agnostic. The token a question is about lives in configuration: a source's `addresses.json`, the dbt `token` var, a question's `parameters.token`, or an input's `filter` in `question.yaml`. It never appears in code, model names or catalog prose.
 - Questions about chain data go through the `/bj` skill (`.claude/skills/blockjuice/`). Every answer comes from the warehouse through files in this repo, never from memory or an MCP tool alone.
 
 ## Writing code
@@ -68,7 +70,7 @@ CI (`.github/workflows/ci.yml`) runs the same checks on every pull request. It a
 - Some tracked files are generated and say nothing about it. Edit their generators: `ingestion/sources.json` comes from `pnpm -C ingestion generate-sources`, which you run after adding or renaming a source (pytest fails while the file is stale). `infra/grafana/dashboards/ingestion.json` and `pipeline.json` come from `infra/grafana/build_dashboards.py`.
 - To rebuild part of the warehouse, run `bj run <pipeline> --select <key>`, where the key is a model name or `<source>/<table>`. A direct `dbt run` or `dbt build` on the warehouse leaves no trace in the run log, so `bj answer` cannot use it as proof of freshness. Direct dbt is fine in a check schema of your own (`DBT_SCHEMA=analytics_<name>_check`).
 - `.env.example` must keep pointing at `localhost:5432` with user `elt`, password `elt` and database `warehouse`, because CI loads it as its environment.
-- Under `answers/`, git tracks only `<slug>/question.yaml`. Commit it in the same PR as the analyses it names.
+- Under `answers/`, git tracks only `<slug>/question.yaml`, `<slug>/analyses/`, `<slug>/macros/` and `<slug>/reference.csv`, plus `README.md` and `CLAUDE.md`. Commit them together in the same PR.
 
 ## Commits and pull requests
 
@@ -79,4 +81,4 @@ CI (`.github/workflows/ci.yml`) runs the same checks on every pull request. It a
 
 ## Factory runs
 
-Two unattended GitHub Actions runs, scope then build, turn analysis tickets into draft PRs. The labels `scope` and `ready-for-agent` start them. See `docs/agents/factory.md` and `docs/adr/0001-software-factory.md`. A factory run is one turn with no git, no gh and no background jobs. Its prompt in `.github/factory/` wins where it differs from this file.
+Two unattended GitHub Actions runs, scope then build, turn tickets into draft PRs: an analysis ticket into a pipeline, a ticket labelled `bug` or `refactor` into a fix or a change to the code's shape. The labels `scope` and `ready-for-agent` start them. See `docs/agents/factory.md`, `docs/adr/0001-software-factory.md` and `docs/adr/0002-core-tickets.md`. A factory run is one turn with no git, no gh and no background jobs. Its prompt in `.github/factory/` wins where it differs from this file.

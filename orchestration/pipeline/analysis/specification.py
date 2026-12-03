@@ -11,6 +11,7 @@ from typing import Any, Literal
 import yaml
 
 from pipeline.cli import BadInput
+from pipeline.analysis.reference import Reference, parse_reference
 from pipeline.analysis.spec import ExecutionPolicy, validate_contracts
 from pipeline.analysis.scope import validate_token_scope
 
@@ -27,11 +28,13 @@ WindowKey = Literal["window", "eval_window"]
 @dataclass(frozen=True)
 class SourceInput:
     """An input that names the source it reads, as <source>.<table>, and the part of the source's
-    addresses.json it needs. all_wallets requires a source that reads unrestricted wallet history."""
+    addresses.json it needs. all_wallets requires a source that reads unrestricted wallet history.
+    allow_narrowed lets a `scope: loaded` answer read a load that a filter narrowed."""
 
     source: str
     filter: dict[str, list[str]]
     all_wallets: bool = False
+    allow_narrowed: bool = False
 
     @property
     def chain(self) -> str:
@@ -61,6 +64,7 @@ class Question:
     freshness: dict[str, Any] = field(default_factory=dict)
     grain: dict[str, list[str]] = field(default_factory=dict)
     parameter_scope: str | None = None
+    reference: Reference | None = None
     authored_sha256: str | None = field(default=None, compare=False)
     authored_text: str | None = field(default=None, compare=False, repr=False)
 
@@ -121,6 +125,7 @@ FIELDS: dict[str, tuple[Callable[[Any], bool], str]] = {
     "marts": (_strings, "a list of strings"),
     "analyses": (_analyses, f"a non-empty list of dbt analysis names matching {ANALYSIS.pattern}"),
     "parameter_scope": (lambda v: v == "token_windows", "token_windows"),
+    "reference": (lambda v: isinstance(v, dict), "a map"),
     **{key: (lambda v: isinstance(v, dict), "a map") for key in ("parameters", "values", "eval_values", "expected_columns", "execution", "freshness", "grain")},
 }
 
@@ -149,9 +154,46 @@ def load_question(
     if not isinstance(raw, dict):
         raise BadInput(f"{label} must be a map with a 'question' key")
     question = _resolve_question(slug, label, raw, authored, window_key)
+    if question.reference and not (path.parent / "reference.csv").is_file():
+        raise BadInput(f"answers/{slug}/reference.csv does not exist, and {label} has a 'reference'")
     if check_eval and window_key == "window" and "eval_window" in raw:
         _resolve_question(slug, label, raw, authored, "eval_window")
     return question
+
+
+HEX = re.compile(r"0x[0-9a-fA-F]+")
+
+
+def input_filters(question: Question) -> dict[str, dict[str, list[str]]]:
+    """The filter of each named input, as the dbt var 'inputs'. Staging lowercases EVM addresses, so hex
+    goes lowercase. load_question has already refused the values SQL would misread."""
+    return {
+        item["name"]: {key: [v.lower() if HEX.fullmatch(v) else v for v in values] for key, values in item["filter"].items()}
+        for item in question.inputs
+        if "name" in item and "filter" in item
+    }
+
+
+def _check_input_filters(inputs: list[dict[str, Any]], label: str) -> None:
+    """The values each named filter hands an analysis through input_values, checked before any dbt work."""
+    named: dict[str, int] = {}
+    for index, item in enumerate(inputs):
+        if "name" not in item or "filter" not in item:
+            continue
+        if item["name"] in named:
+            raise BadInput(
+                f"{label}: 'inputs[{index}].name' is {item['name']!r}, which 'inputs[{named[item['name']]}]' also has;"
+                " two inputs with a filter need two names"
+            )
+        named[item["name"]] = index
+        for key, values in item["filter"].items():
+            for value in values:
+                if "'" in value or "\\" in value:
+                    raise BadInput(f"{label}: 'inputs[{index}].filter.{key}' holds {value!r}, which may not hold ' or \\")
+                # A stray space would keep a hex value from matching, and from being lowercased.
+                compact = "".join(value.split())
+                if value != compact and HEX.fullmatch(compact):
+                    raise BadInput(f"{label}: 'inputs[{index}].filter.{key}' holds {value!r}; remove the whitespace")
 
 
 def _resolve_question(slug: str, label: str, raw: dict, authored: bytes, window_key: WindowKey) -> Question:
@@ -169,7 +211,11 @@ def _resolve_question(slug: str, label: str, raw: dict, authored: bytes, window_
     blocks = {key: _window_blocks(raw.get(key, {}), label, key) for key in ("window", "eval_window")}
     sources = []
     for index, item in enumerate(raw.get("inputs", [])):
+        if "name" in item and (not isinstance(item["name"], str) or not item["name"].strip()):
+            raise BadInput(f"{label}: 'inputs[{index}].name' must be a non-empty string")
         if "source" not in item:
+            if "filter" in item and not _filter(item["filter"]):
+                raise BadInput(f"{label}: 'inputs[{index}].filter' must map keys to lists of quoted strings")
             continue
         if not isinstance(item["source"], str) or not SOURCE.match(item["source"]):
             raise BadInput(f"{label}: 'inputs[{index}].source' must be <source>.<table>")
@@ -184,7 +230,11 @@ def _resolve_question(slug: str, label: str, raw: dict, authored: bytes, window_
             raise BadInput(f"{label}: 'inputs[{index}].all_wallets' must be boolean")
         if all_wallets and "wallets" in wanted:
             raise BadInput(f"{label}: 'inputs[{index}].all_wallets' must be false when filter.wallets is set")
-        sources.append(SourceInput(item["source"], wanted, all_wallets))
+        allow_narrowed = item.get("allow_narrowed", False)
+        if not isinstance(allow_narrowed, bool):
+            raise BadInput(f"{label}: 'inputs[{index}].allow_narrowed' must be boolean")
+        sources.append(SourceInput(item["source"], wanted, all_wallets, allow_narrowed))
+    _check_input_filters(raw.get("inputs", []), label)
     resolved_parameters, policy = validate_contracts(raw)
     if "eval_values" in raw:
         evaluation, _ = validate_contracts({**raw, "values": {**raw.get("values", {}), **raw["eval_values"]}})
@@ -192,11 +242,16 @@ def _resolve_question(slug: str, label: str, raw: dict, authored: bytes, window_
             resolved_parameters = evaluation
     if raw.get("parameter_scope") == "token_windows":
         validate_token_scope(resolved_parameters, blocks[window_key], sources, label)
-    analysis_names = tuple(raw.get("analyses", [slug.replace("-", "_")]))
+    analysis_names = tuple(raw.get("analyses", ["headline"]))
     for field_name in ("expected_columns", "grain"):
         unknown = set(raw.get(field_name, {})) - set(analysis_names)
         if unknown:
             raise BadInput(f"{label}: {field_name} names undeclared analyses: {', '.join(sorted(unknown))}")
+    reference = None
+    if "reference" in raw:
+        if "eval_window" not in raw:
+            raise BadInput(f"{label}: 'reference' needs 'eval_window', the blocks the reference rows cover")
+        reference = parse_reference(raw["reference"], analysis_names, label)
     asked = raw.get("asked")
     return Question(
         slug=slug,
@@ -217,6 +272,7 @@ def _resolve_question(slug: str, label: str, raw: dict, authored: bytes, window_
         freshness=raw.get("freshness", {}),
         grain=raw.get("grain", {}),
         parameter_scope=raw.get("parameter_scope"),
+        reference=reference,
         authored_sha256=hashlib.sha256(authored).hexdigest(),
         authored_text=authored.decode("utf-8"),
     )

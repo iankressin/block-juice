@@ -8,7 +8,7 @@ import psycopg2
 import pytest
 
 from pipeline.cli import BadInput, coverage, main
-from pipeline.cli.coverage import Coverage, stream_sources
+from pipeline.cli.coverage import Coverage, ScopeCoverage, stream_sources
 from pipeline.sources import SOURCES_FILE, read_sources
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -159,6 +159,8 @@ def test_a_key_that_holds_neither_an_address_nor_a_list_of_them_is_bad_input(rep
 
 @pytest.mark.parametrize("wallets", [[], None, WALLET, [42], {"owner": WALLET}])
 def test_invalid_optional_wallet_filter_is_not_treated_as_all_wallets(repo, monkeypatch, wallets):
+    entry = {**TRANSFERS, "coverage": {"filters": ["wallets", "tokens"], "unrestricted": ["wallets"]}}
+    (repo / SOURCES_FILE).write_text(json.dumps([entry]))
     monkeypatch.setattr(coverage, "read_cursor", lambda source_table: 180)
     folder = coverage.folders(repo)["ethereum.erc20_transfers"]
     (folder / "addresses.json").write_text(json.dumps({"tokens": [USDC], "wallets": wallets}))
@@ -218,21 +220,24 @@ def coverage_json(repo, monkeypatch, capsys, cursor, *args):
     return json.loads(capsys.readouterr().out)
 
 
+PRINTED_WITHOUT_SCOPES = [
+    {
+        "source": "ethereum.erc20_transfers",
+        "raw_table": "raw.ethereum_erc20_transfers",
+        "start_block": 100,
+        "start_block_file": "ingestion/sources/evm-erc20-transfers/chains/ethereum/.env.example",
+        "cursor": 180,
+        "filter": {"wallets": [WALLET], "tokens": [USDC]},
+        "covered": None,
+        "provenance": "unverified",
+        "verified_ranges": [],
+        "generations": [],
+    }
+]
+
+
 def test_prints_each_stream_source_with_its_blocks_and_filter(repo, monkeypatch, capsys):
-    assert coverage_json(repo, monkeypatch, capsys, 180) == [
-        {
-            "source": "ethereum.erc20_transfers",
-            "raw_table": "raw.ethereum_erc20_transfers",
-            "start_block": 100,
-            "start_block_file": "ingestion/sources/evm-erc20-transfers/chains/ethereum/.env.example",
-            "cursor": 180,
-            "filter": {"wallets": [WALLET], "tokens": [USDC]},
-            "covered": None,
-            "provenance": "unverified",
-            "verified_ranges": [],
-            "generations": [],
-        }
-    ]
+    assert coverage_json(repo, monkeypatch, capsys, 180) == PRINTED_WITHOUT_SCOPES
 
 
 def test_covered_is_null_before_the_first_run(repo, monkeypatch, capsys):
@@ -266,31 +271,18 @@ def test_gaps_name_each_block_and_address_that_was_not_loaded():
     assert loaded(cursor=None).gaps((100, 100), {}) == ["no run has saved a cursor"]
 
 
-@pytest.mark.parametrize("source, table", [
-    ("ethereum", "erc20_transfers"),
-    ("arbitrum", "erc20_transfers"),
-    ("base", "erc20_transfers"),
-    ("polygon", "polymarket_ctf"),
-    ("polygon", "polymarket_ctf_exchange_v2"),
-])
-def test_known_all_wallet_sources_cover_a_requested_wallet(source, table):
-    read = replace(loaded(), source=source, table=table, filter={"tokens": [USDC]})
+def test_a_source_whose_contract_leaves_wallets_optional_covers_a_requested_wallet():
+    read = replace(loaded(), filter={"tokens": [USDC]}, unrestricted=frozenset({"wallets"}))
     assert read.gaps((100, 180), {"wallets": [WALLET]}) == []
-    assert read.gaps((100, 180), {"tokens": ["missing-token"]}) == [
-        "tokens not in addresses.json: missing-token"
-    ]
+    assert read.gaps((100, 180), {"tokens": ["missing-token"]}) == ["tokens not in addresses.json: missing-token"]
+    assert read.gaps((100, 180), {}, all_wallets=True) == []
 
 
-@pytest.mark.parametrize("source, table", [
-    ("ethereum", "wallet_transactions"),
-    ("ethereum", "cow_ethflow"),
-    ("unknown", "erc20_transfers"),
-    ("polygon", "unknown"),
-])
-def test_missing_wallets_are_not_a_wildcard_for_other_sources(source, table):
-    read = replace(loaded(), source=source, table=table, filter={"tokens": [USDC]})
-    assert read.gaps((100, 180), {"wallets": [WALLET]}) == [
-        "addresses.json has no 'wallets'"
+def test_missing_wallets_are_not_a_wildcard_without_the_contract():
+    read = replace(loaded(), filter={"tokens": [USDC]})
+    assert read.gaps((100, 180), {"wallets": [WALLET]}) == ["addresses.json has no 'wallets'"]
+    assert read.gaps((100, 180), {}, all_wallets=True) == [
+        "unrestricted wallet coverage is unknown for ethereum.erc20_transfers"
     ]
 
 
@@ -311,7 +303,8 @@ def test_token_answers_require_transfers_for_all_wallets(slug):
     assert {source.chain for source in transfers} == set(question.blocks)
     for source in transfers:
         start, end = question.blocks[source.chain]
-        loaded = Coverage(source.chain, "erc20_transfers", "", start, ".env", end, {"tokens": source.filter["tokens"]})
+        loaded = Coverage(source.chain, "erc20_transfers", "", start, ".env", end, {"tokens": source.filter["tokens"]},
+                          unrestricted=frozenset({"wallets"}))
         assert coverage_check([source], {source.source: loaded}, question.blocks).passed
         restricted = replace(loaded, filter={**loaded.filter, "wallets": [WALLET]})
         check = coverage_check([source], {source.source: restricted}, question.blocks)
@@ -328,7 +321,8 @@ def test_rn1_answer_requires_all_reference_exchanges():
         exchanges = [row["address"] for row in csv.DictReader(contracts) if row["version"] == "ctf_exchange_v2"]
     assert len(exchanges) == 3
     start, end = question.blocks["polygon"]
-    loaded = Coverage("polygon", "polymarket_ctf_exchange_v2", "", start, ".env", end, {"exchanges": exchanges})
+    loaded = Coverage("polygon", "polymarket_ctf_exchange_v2", "", start, ".env", end, {"exchanges": exchanges},
+                       unrestricted=frozenset({"wallets"}))
     assert not loaded.gaps((start, end), fills.filter)
     for exchange in exchanges:
         partial = replace(loaded, filter={"exchanges": [address for address in exchanges if address != exchange]})
@@ -345,12 +339,12 @@ def evidence(first, last, filters=None, verified=True):
 
 def test_committed_contract_not_edited_files_establishes_coverage():
     read = replace(loaded(), evidence=(evidence(100, 180),), dataset_hash="dataset")
-    assert read.gaps((100, 180), {"wallets": [WALLET]}) == []
+    assert read.gaps((100, 180), {"tokens": [USDC], "wallets": [WALLET]}) == []
     changed = replace(read, filter={"tokens": [UNI]})
     assert changed.covered is None
-    assert changed.gaps((100, 180), {})
+    assert changed.gaps((100, 180), {"tokens": [UNI]})
     restored = replace(changed, evidence=read.evidence + (evidence(100, 180, {"tokens": [UNI]}),))
-    assert restored.gaps((100, 180), {}) == []
+    assert restored.gaps((100, 180), {"tokens": [UNI]}) == []
 
 
 FILLS = {"name": "hypercore", "table": "fills", "package": "hypercore-fills", "coverage": {
@@ -368,8 +362,8 @@ def test_case_sensitive_names_cover_only_their_exact_spelling_while_addresses_ig
                     {"users": [WALLET], "coins": ["ZEC"]}, (fills_evidence(100, 180, ["ZEC"]),), "dataset",
                     {}, frozenset({"users", "coins"}), frozenset({"coins"}))
     assert read.covered == (100, 180)
-    assert read.gaps((100, 180), {"coins": ["ZEC"]}) == []
-    assert read.gaps((100, 180), {"coins": ["zec"]})
+    assert read.gaps((100, 180), {"users": [WALLET], "coins": ["ZEC"]}) == []
+    assert read.gaps((100, 180), {"users": [WALLET], "coins": ["zec"]})
     assert read.gaps((100, 180), {"users": [WALLET.upper().replace("0X", "0x")], "coins": ["ZEC"]}) == []
     legacy = replace(read, evidence=None)
     assert legacy.gaps((100, 180), {"coins": ["ZEC"]}) == []
@@ -397,17 +391,18 @@ def test_read_expects_coin_names_in_the_case_ingestion_recorded(repo, monkeypatc
     assert expected[0]["filter"] == {"users": [WALLET.lower()], "coins": ["ZEC", "io:ANTH"]}
     assert result.covered == (100, 180)
     assert result.gaps((100, 180), {"coins": ["zec"]})
+    assert coverage.read(repo, "hypercore.fills").unrestricted == frozenset({"users", "coins"})
 
 
 def test_all_wallets_requires_unrestricted_evidence_throughout_the_window():
     restricted = evidence(100, 180, {"tokens": [USDC.lower()], "wallets": [WALLET.lower()]})
     unrestricted = evidence(100, 170)
     read = replace(loaded(), evidence=(restricted, unrestricted))
-    assert read.gaps((100, 180), {"wallets": [WALLET]}) == []
-    assert read.gaps((100, 170), {}, all_wallets=True) == []
-    assert read.gaps((100, 180), {}, all_wallets=True)
+    assert read.gaps((100, 180), {"tokens": [USDC], "wallets": [WALLET]}) == []
+    assert read.gaps((100, 170), {"tokens": [USDC]}, all_wallets=True) == []
+    assert read.gaps((100, 180), {"tokens": [USDC]}, all_wallets=True)
     unrestricted["config"]["unrestricted"] = []
-    assert read.gaps((100, 170), {}, all_wallets=True)
+    assert read.gaps((100, 170), {"tokens": [USDC]}, all_wallets=True)
 
 
 def test_legacy_cursor_never_certifies_its_current_config():
@@ -421,18 +416,87 @@ def test_legacy_cursor_never_certifies_its_current_config():
 def test_separate_generations_can_close_gaps_but_cannot_invent_them():
     read = replace(loaded(), evidence=(evidence(100, 120), evidence(122, 180)))
     assert read.covered is None
-    assert read.gaps((100, 180), {})
+    assert read.gaps((100, 180), {"tokens": [USDC]})
     read = replace(read, evidence=read.evidence + (evidence(121, 121),))
     assert read.covered == (100, 180)
-    assert read.gaps((100, 180), {}) == []
+    assert read.gaps((100, 180), {"tokens": [USDC]}) == []
 
 
 def test_restricted_wallet_history_does_not_cover_removing_the_restriction():
     read = replace(loaded(), filter={"tokens": [USDC]}, evidence=(
         evidence(100, 180, {"tokens": [USDC.lower()], "wallets": [WALLET.lower()]}),))
     assert read.covered is None
-    assert read.gaps((100, 180), {})
-    assert read.gaps((100, 180), {"wallets": [WALLET]}) == []
+    assert read.gaps((100, 180), {"tokens": [USDC]})
+    assert read.gaps((100, 180), {"tokens": [USDC], "wallets": [WALLET]}) == []
+
+
+NARROWED = {"tokens": [USDC.lower()], "wallets": [WALLET.lower()]}
+
+
+def test_a_question_that_leaves_a_restricted_key_out_fails_and_names_it():
+    # addresses.json on disk still lists the wallet. The question's own filter decides.
+    read = replace(loaded(), evidence=(evidence(100, 180, NARROWED),), dataset_hash="dataset")
+    assert read.gaps((100, 180), {"tokens": [USDC]}) == [
+        "the recorded loads restrict wallets, which the input's filter does not name; "
+        "add wallets to the input's filter in question.yaml"
+    ]
+    assert read.gaps((100, 180), {"tokens": [USDC], "wallets": [WALLET]}) == []
+
+
+def test_the_filter_hint_shows_only_when_naming_the_keys_would_cover_the_window():
+    read = replace(loaded(), evidence=(evidence(100, 180, NARROWED),), dataset_hash="dataset")
+    gaps = read.gaps((100, 250), {"tokens": [USDC]})
+    assert gaps and "add wallets" not in gaps[0]
+    # A later load over every wallet covers the rest, so naming wallets is all the input lacks.
+    later = replace(read, evidence=read.evidence + (evidence(181, 250),))
+    assert "add wallets" in later.gaps((100, 250), {"tokens": [USDC]})[0]
+    assert later.gaps((100, 250), {"tokens": [USDC], "wallets": [WALLET]}) == []
+
+
+def test_a_later_edit_to_addresses_json_does_not_change_an_old_answers_verdict():
+    old = replace(loaded(), evidence=(evidence(100, 180, NARROWED),), dataset_hash="dataset")
+    # Another question adds a token to the file. The record that proved the old answer is unchanged.
+    edited = replace(old, filter={"wallets": [WALLET], "tokens": [USDC, UNI]})
+    for wanted in ({"wallets": [WALLET]}, {"wallets": [WALLET], "tokens": [USDC]}):
+        assert edited.gaps((100, 180), wanted) == old.gaps((100, 180), wanted)
+    assert edited.gaps((100, 180), {"wallets": [WALLET], "tokens": [USDC]}) == []
+
+
+def test_all_wallets_is_never_told_to_name_wallets():
+    read = replace(loaded(), evidence=(evidence(100, 180, NARROWED),), dataset_hash="dataset")
+    gaps = read.gaps((100, 180), {"tokens": [USDC]}, all_wallets=True)
+    assert gaps and "add wallets" not in gaps[0]
+    assert read.unnamed_keys({"tokens": [USDC]}, all_wallets=True) == []
+
+
+def test_a_key_the_source_no_longer_reads_is_not_asked_for():
+    record = evidence(100, 180, {"tokens": [USDC.lower()], "pools": ["0x01"]})
+    read = replace(loaded(), evidence=(record,), dataset_hash="dataset", supported_filters=frozenset({"tokens", "wallets"}))
+    assert read.unnamed_keys({"tokens": [USDC]}) == []
+    assert read.gaps((100, 180), {"tokens": [USDC]}) == []
+
+
+def test_every_shipped_stream_input_names_each_key_its_source_restricts():
+    from pipeline.cli.question import load_question
+
+    entries = {f"{e.name}.{e.table}": e for e in read_sources((REPO_ROOT / SOURCES_FILE).read_text())}
+    streams = set(stream_sources(REPO_ROOT))
+    problems = []
+    for path in sorted((REPO_ROOT / "answers").glob("*/question.yaml")):
+        question = load_question(REPO_ROOT, path.parent.name)
+        if question.window.get("scope") == "loaded":
+            continue
+        for item in question.sources:
+            if item.source not in streams:
+                continue
+            entry = entries[item.source]
+            contract = entry.coverage or {}
+            supported = frozenset(contract["filters"]) if "filters" in contract else None
+            loaded_keys = coverage.address_filter(REPO_ROOT, entry.folder(REPO_ROOT), supported=supported)
+            left_out = sorted(set(loaded_keys) - set(item.filter) - ({"wallets"} if item.all_wallets else set()))
+            if left_out:
+                problems.append(f"{question.slug}: {item.source} leaves out {', '.join(left_out)}")
+    assert problems == []
 
 
 def test_changed_dataset_and_unverified_factory_cache_are_not_coverage():
@@ -513,6 +577,55 @@ def test_factory_history_from_a_shared_cache_requires_fresh_discovery():
     item = evidence(100, 180)
     item["config"]["settings"]["POOLS_START_BLOCK"] = 50
     read = replace(loaded(), evidence=(item,), settings={"POOLS_START_BLOCK": 50})
-    assert read.gaps((100, 180), {})
+    assert read.gaps((100, 180), {"tokens": [USDC]})
     rebuilt = {**item, "config": {**item["config"], "version": 2}}
-    assert replace(read, evidence=(item, rebuilt)).gaps((100, 180), {}) == []
+    assert replace(read, evidence=(item, rebuilt)).gaps((100, 180), {"tokens": [USDC]}) == []
+
+
+def add_scope(repo, name, addresses, env=None):
+    folder = repo / "ingestion/sources/evm-erc20-transfers/chains/ethereum/scopes" / name
+    folder.mkdir(parents=True)
+    (folder / "addresses.json").write_text(json.dumps(addresses))
+    if env is not None:
+        (folder / ".env.example").write_text(env)
+
+
+def test_each_scope_is_read_as_a_configuration_of_its_own(repo, monkeypatch):
+    add_scope(repo, "mexc-2026-11", {"tokens": [USDC], "wallets": [WALLET]}, "START_BLOCK=40\nEND_BLOCK=90\n")
+    add_scope(repo, "uni-only", {"tokens": [UNI]})
+    monkeypatch.setattr(coverage, "read_cursor", lambda source_table: 180)
+    cursors = {(100, ("tokens", "wallets")): 180, (40, ("tokens", "wallets")): 90, (100, ("tokens",)): 60}
+    monkeypatch.setattr(coverage, "read_configuration_cursor",
+                        lambda source_table, config: (True, cursors[config["startBlock"], tuple(sorted(config["filter"]))]))
+    read = coverage.read(repo, "ethereum.erc20_transfers")
+    folder = "ingestion/sources/evm-erc20-transfers/chains/ethereum"
+    assert read.cursor == 180
+    assert read.scopes == (
+        ScopeCoverage("mexc-2026-11", 40, f"{folder}/scopes/mexc-2026-11/.env.example", 90, {"tokens": [USDC], "wallets": [WALLET]}),
+        ScopeCoverage("uni-only", 100, f"{folder}/.env.example", 60, {"tokens": [UNI]}),
+    )
+    assert [scope["name"] for scope in read.to_json()["scopes"]] == ["mexc-2026-11", "uni-only"]
+
+
+def test_a_source_without_scopes_prints_what_it_printed_before(repo, monkeypatch, capsys):
+    assert coverage_json(repo, monkeypatch, capsys, 180) == PRINTED_WITHOUT_SCOPES
+
+
+def test_a_scopes_cursor_never_falls_back_to_the_standing_cursor(repo, monkeypatch):
+    add_scope(repo, "mexc-2026-11", {"tokens": [USDC]}, "START_BLOCK=40\nEND_BLOCK=90\n")
+    add_scope(repo, "uni-only", {"tokens": [UNI]})
+    monkeypatch.setattr(coverage, "read_cursor", lambda source_table: 180)
+    answers = {(100, ("tokens", "wallets")): (True, 180), (40, ("tokens",)): (False, None), (100, ("tokens",)): (True, None)}
+    monkeypatch.setattr(coverage, "read_configuration_cursor",
+                        lambda source_table, config: answers[config["startBlock"], tuple(sorted(config["filter"]))])
+    read = coverage.read(repo, "ethereum.erc20_transfers")
+    assert read.cursor == 180
+    assert [(scope.name, scope.cursor) for scope in read.scopes] == [("mexc-2026-11", None), ("uni-only", None)]
+
+
+def test_a_scopes_record_proves_an_answer_the_standing_file_never_could():
+    standing = evidence(100, 180)
+    scope = evidence(40, 90, {"tokens": [UNI.lower()], "wallets": [WALLET.lower()]})
+    read = replace(loaded(), evidence=(standing, scope), dataset_hash="dataset")
+    assert read.gaps((40, 90), {"tokens": [UNI], "wallets": [WALLET]}) == []
+    assert read.gaps((40, 120), {"tokens": [UNI], "wallets": [WALLET]})

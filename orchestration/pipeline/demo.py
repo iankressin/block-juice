@@ -184,6 +184,7 @@ def worker(repo_root: Path, folder: Path, output: Path) -> None:
     destination = folder / "answers" / slug
     destination.mkdir(parents=True)
     shutil.copy2(repo_root / "answers" / slug / "question.yaml", destination / "question.yaml")
+    shutil.copytree(repo_root / "answers" / slug / "analyses", destination / "analyses")
     wait_for_postgres()
     load_fixture(repo_root)
     project = folder / "transformation"
@@ -191,7 +192,7 @@ def worker(repo_root: Path, folder: Path, output: Path) -> None:
     # Balance reconciliation tests also reference the transfer mart. Build its empty fixture
     # dependencies, so the ordinary checks can run without fake relations or skipped tests.
     result = answer.dbt(project, "build", "--select", "+latest_balances", "+erc20_transfers",
-                        "--exclude", "tag:reference", "--target-path", str(project / "target"))
+                        "--target-path", str(project / "target"))
     if not result.success:
         raise BadInput(f"demo dbt build failed: {answer.dbt_error(result)}")
     record_build(project / "target", started)

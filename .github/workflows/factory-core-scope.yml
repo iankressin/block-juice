@@ -1,0 +1,386 @@
+# The factory's scope run for a core ticket (docs/agents/factory.md). The owner's `scope` label starts it on a
+# ticket labelled `bug` or `refactor`. Three jobs, so the model never shares a machine with a token that can
+# write: `claim` removes the label with the App's token, `work` has the model scope the ticket with read-only
+# access and checks the proof on the base, and `publish`, on a fresh runner, checks the files and posts them as
+# one scope comment with the App's token. A bug's proof is one failing test, which `work` saves as a patch, and
+# a refactor's is tests that exist and pass.
+name: Factory core scope
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+env:
+  FACTORY_MODEL: claude-opus-5-5
+  FACTORY_MAX_TURNS: "100"
+  NODE_VERSION: "24"
+  PYTHON_VERSION: "3.13"
+  GH_REPO: ${{ github.repository }}
+  ISSUE: ${{ github.event.issue.number }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  # The run's first write. A run that finds the label gone does nothing else. Only the repository owner's label
+  # starts a run: anyone can file an issue, and the labels an issue form applies count as the filer's. A ticket
+  # with neither `bug` nor `refactor` is an analysis ticket, which factory-scope.yml takes. The kind picks the
+  # prompt and the proof, so a core ticket with both, or with neither by the time of the claim, goes to a human.
+  claim:
+    if: github.event.label.name == 'scope' && github.event.sender.login == github.repository_owner && (contains(github.event.issue.labels.*.name, 'bug') || contains(github.event.issue.labels.*.name, 'refactor'))
+    # On each job, not the workflow, so a run for any other label never joins the queue and bumps a waiting job.
+    concurrency:
+      group: factory-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      claimed: ${{ steps.claim.outputs.claimed }}
+      kind: ${{ steps.claim.outputs.kind }}
+    steps:
+      - name: Create the App token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.FACTORY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+          permission-issues: write
+          permission-metadata: read
+
+      - name: Claim the ticket
+        id: claim
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          labels=$(gh issue view "$ISSUE" --json labels --jq '.labels[].name')
+          if ! grep -qx scope <<<"$labels"; then
+            echo "already claimed"
+            exit 0
+          fi
+          remove=scope
+          if grep -qx ready-for-human <<<"$labels"; then remove="$remove,ready-for-human"; fi
+          gh issue edit "$ISSUE" --remove-label "$remove"
+          kind=$(grep -x -E 'bug|refactor' <<<"$labels" || true)
+          if [ "$(grep -c . <<<"$kind")" != 1 ]; then
+            gh issue comment "$ISSUE" --body "This ticket must carry exactly one kind label, bug or refactor. It carries: $(paste -s -d ' ' - <<<"${kind:-none}"). Fix the labels, then add \`scope\` again."
+            gh issue edit "$ISSUE" --add-label ready-for-human
+            exit 0
+          fi
+          {
+            echo "claimed=true"
+            echo "kind=$kind"
+          } >> "$GITHUB_OUTPUT"
+
+  # The model's job. GITHUB_TOKEN only reads here, and claude-code-action puts it in the checkout's git config.
+  # The model can rewrite anything on this runner, so publish checks every file again, and the build run runs
+  # the proof again on a runner the model never touched.
+  work:
+    needs: claim
+    if: needs.claim.outputs.claimed == 'true'
+    concurrency:
+      group: factory-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      issues: read
+    services:
+      warehouse:
+        image: postgres:16
+        env:
+          POSTGRES_USER: elt
+          POSTGRES_PASSWORD: elt
+          POSTGRES_DB: warehouse
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U elt -d warehouse"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    outputs:
+      red: ${{ steps.red.outputs.status }}
+      red_detail: ${{ steps.red.outputs.detail }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The glue and the git config as they were before the model, for the steps that run after it.
+      - name: Keep the default branch's glue
+        id: glue
+        run: |
+          cp -R .github/factory "$RUNNER_TEMP/factory"
+          cp .git/config "$RUNNER_TEMP/git-config"
+          echo "dir=$RUNNER_TEMP/factory" >> "$GITHUB_OUTPUT"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: orchestration/uv.lock
+
+      - name: Install Python packages
+        run: uv sync --locked
+        working-directory: orchestration
+
+      - name: Write the ticket and the ticket list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FACTORY: ${{ steps.glue.outputs.dir }}
+        run: |
+          raw="$RUNNER_TEMP/raw"
+          mkdir -p "$raw" .factory
+          # The issue as it was when the owner added the label, so an edit after the label waits for the next one.
+          jq .issue "$GITHUB_EVENT_PATH" > "$raw/issue.json"
+          gh api --paginate --slurp "repos/$GH_REPO/issues/$ISSUE/comments" > "$raw/comments.json"
+          uv run --project orchestration python "$FACTORY/factory.py" ticket "$raw" > .factory/issue.md
+          gh issue list --state all --limit 200 --json number,title,state,labels > .factory/open-issues.json
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ingestion/package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: ingestion/pnpm-lock.yaml
+
+      # As CI does: the example values point at the Postgres service above. psql reads the same settings.
+      - name: Load .env.example into the environment
+        run: |
+          grep -E '^[A-Z_]+=' .env.example >> "$GITHUB_ENV"
+          sed -nE 's/^WAREHOUSE_(HOST|PORT|USER|PASSWORD)=/PG\1=/p; s/^WAREHOUSE_DB=/PGDATABASE=/p' .env.example >> "$GITHUB_ENV"
+
+      - name: Set up the checkout and the run log
+        run: |
+          uv run --project orchestration bj install
+          psql -v ON_ERROR_STOP=1 -q -f infra/postgres/ops.sql
+
+      - name: Read the prompt
+        id: prompt
+        env:
+          FACTORY: ${{ steps.glue.outputs.dir }}
+          KIND: ${{ needs.claim.outputs.kind }}
+        run: |
+          {
+            echo "text<<FACTORY_PROMPT_END"
+            cat "$FACTORY/$KIND-scope.md"
+            echo "FACTORY_PROMPT_END"
+          } >> "$GITHUB_OUTPUT"
+
+      # The files decide, not the model's exit: publish checks them even when this step fails.
+      # The run is one turn, and the action exits when the model ends it. So the model gets no background jobs
+      # and no tool that waits for a later turn: neither would ever report back. One command gets ten minutes,
+      # which covers a package's tests, and the step gets 45.
+      - name: Scope the ticket
+        id: claude
+        continue-on-error: true
+        timeout-minutes: 45
+        uses: anthropics/claude-code-action@v1
+        env:
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
+          BASH_MAX_TIMEOUT_MS: "600000"
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: ${{ steps.prompt.outputs.text }}
+          claude_args: |
+            --model ${{ env.FACTORY_MODEL }}
+            --max-turns ${{ env.FACTORY_MAX_TURNS }}
+            --allowedTools "Read,Grep,Glob,Edit,Write,Bash(uv run *),Bash(pnpm *),Bash(psql *),Bash(set -a *),Bash(set +a *),Bash(. ./.env *)"
+            --disallowedTools "Bash(git push *),Bash(gh *),ScheduleWakeup,Monitor,CronCreate"
+
+      # The git config and hooks go back to their state before the model, so a filter or hook it set in the
+      # repo cannot change what goes into the patch. The patch holds the files scope.yaml names as the proof's
+      # tests, and nothing else the model changed. It is cut against the commit the run started on, wherever
+      # the model left HEAD. A refactor's proof tests exist already, so it gets no patch.
+      - name: Save the scoped test as a patch
+        id: patch
+        env:
+          FACTORY: ${{ steps.glue.outputs.dir }}
+          KIND: ${{ needs.claim.outputs.kind }}
+        run: |
+          cp "$RUNNER_TEMP/git-config" .git/config
+          rm -rf .git/hooks
+          mkdir -p "$RUNNER_TEMP/out"
+          for file in scope.yaml comment.md; do
+            if [ -f ".factory/$file" ]; then cp ".factory/$file" "$RUNNER_TEMP/out/"; fi
+          done
+          if [ "$KIND" != bug ]; then exit 0; fi
+          uv run --project orchestration python "$FACTORY/factory.py" core-tests .factory/scope.yaml > "$RUNNER_TEMP/proof-tests"
+          tests=()
+          while IFS= read -r test; do tests+=("$test"); done < "$RUNNER_TEMP/proof-tests"
+          git add --intent-to-add -- "${tests[@]}"
+          git diff --binary "$GITHUB_SHA" -- "${tests[@]}" > "$RUNNER_TEMP/out/proof.patch"
+
+      # A bug's test that passes before the fix proves nothing about it, and a refactor's tests must pass before
+      # the change as after it. The checkout goes back to the commit the run started on, with a bug's patch alone,
+      # so no tracked file the model changed can decide how the tests end. git refuses an empty patch, and a
+      # refactor's scope has none. The model still worked on this runner, so the comment says who reports the
+      # result, and the build run proves it again where the model never was.
+      - name: Check the proof on the base
+        id: red
+        env:
+          FACTORY: ${{ steps.glue.outputs.dir }}
+        run: |
+          git reset --quiet --hard "$GITHUB_SHA"
+          git clean --quiet -fd
+          if [ -s "$RUNNER_TEMP/out/proof.patch" ]; then git apply "$RUNNER_TEMP/out/proof.patch"; fi
+          uv run --project orchestration python "$FACTORY/factory.py" proof-run "$RUNNER_TEMP/out" "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/red.tsv"
+          cat "$RUNNER_TEMP/red.tsv"
+          uv run --project orchestration python "$FACTORY/factory.py" proof-verdict "$RUNNER_TEMP/out" "$RUNNER_TEMP/red.tsv" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Collect the transcript
+        id: transcript
+        if: always()
+        env:
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          FACTORY: ${{ steps.glue.outputs.dir }}
+        run: |
+          ls -laR ~/.claude/projects || echo "no session files under ~/.claude/projects"
+          mkdir -p "$RUNNER_TEMP/transcript"
+          if [ -d ~/.claude/projects ]; then cp -R ~/.claude/projects/. "$RUNNER_TEMP/transcript/"; fi
+          if [ -f "$EXECUTION_FILE" ]; then cp "$EXECUTION_FILE" "$RUNNER_TEMP/transcript/"; fi
+          uv run --project orchestration python "$FACTORY/factory.py" scrub "$RUNNER_TEMP/transcript" CLAUDE_CODE_OAUTH_TOKEN
+          uv run --project orchestration python "$FACTORY/factory.py" scrub .factory CLAUDE_CODE_OAUTH_TOKEN
+
+      # always(), so publish gets whatever the patch step saved, even comment.md alone, plus how the model step
+      # ended and the error it ended with, for the hand-off. Scrubbed, since artifacts of a public repo are open
+      # to any signed-in user.
+      - name: Collect the scope files
+        id: scope_files
+        if: always()
+        env:
+          MODEL_OUTCOME: ${{ steps.claude.outcome }}
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          FACTORY: ${{ steps.glue.outputs.dir }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          {
+            echo "$MODEL_OUTCOME"
+            uv run --project orchestration python "$FACTORY/factory.py" model-error "${EXECUTION_FILE:-/nonexistent}"
+          } > "$RUNNER_TEMP/out/model.txt"
+          uv run --project orchestration python "$FACTORY/factory.py" scrub "$RUNNER_TEMP/out" CLAUDE_CODE_OAUTH_TOKEN
+
+      # Only after the masks above ended well: a failed mask must not publish what it was meant to hide.
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.transcript.outcome == 'success'
+        with:
+          name: factory-core-scope-${{ github.event.issue.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/transcript
+            .factory
+          include-hidden-files: true
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.scope_files.outcome == 'success'
+        with:
+          name: factory-core-scope-${{ github.event.issue.number }}-${{ github.run_id }}-out
+          path: ${{ runner.temp }}/out
+          overwrite: true
+          retention-days: 7
+
+  # A fresh runner the model never touched. It runs code from the default branch only, and reads the model's
+  # files as data.
+  publish:
+    needs: [claim, work]
+    if: always() && needs.claim.outputs.claimed == 'true'
+    concurrency:
+      group: factory-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Create the App token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.FACTORY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+          permission-issues: write
+          permission-metadata: read
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # No cache: the work job's runner could have saved one with the model's files in it.
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+
+      - name: Install Python packages
+        run: uv sync --locked
+        working-directory: orchestration
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: factory-core-scope-${{ github.event.issue.number }}-${{ github.run_id }}-out
+          path: .factory
+
+      # Before anything is posted: the model can write a secret into its files.
+      - name: Scrub the scope files
+        id: scrub
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: uv run --project orchestration python .github/factory/factory.py scrub .factory CLAUDE_CODE_OAUTH_TOKEN
+
+      # The comment goes out only if the files keep the contract and the work job saw the proof hold on the base.
+      # The ticket's kind comes from its label, as claim read it, never from scope.yaml, which the model wrote.
+      - name: Check the scope and post the comment
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          KIND: ${{ needs.claim.outputs.kind }}
+          RED: ${{ needs.work.outputs.red }}
+          RED_DETAIL: ${{ needs.work.outputs.red_detail }}
+        run: |
+          errors="$RUNNER_TEMP/scope-check.txt"
+          checked=0
+          uv run --project orchestration python .github/factory/factory.py core-comment .factory --base "$GITHUB_SHA" --kind "$KIND" > "$RUNNER_TEMP/scope-comment.md" 2> "$errors" || checked=$?
+          cat "$errors" >&2
+          if [ "$checked" -ne 0 ]; then exit 1; fi
+          if [ "$RED" != passed ]; then
+            echo "The proof does not hold on the base yet: ${RED_DETAIL:-the workflow could not run it on the base}." | tee "$errors" >&2
+            exit 1
+          fi
+          rm "$errors"
+          gh issue comment "$ISSUE" --body-file "$RUNNER_TEMP/scope-comment.md"
+
+      # The model writes only comment.md when it cannot reproduce the bug, to tell the human what it tried. The
+      # prose goes out only once scrubbed. The check's error is there only when the check ran, which is after
+      # the scrub passed.
+      - name: Hand the ticket to a human
+        if: failure()
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SCRUBBED: ${{ steps.scrub.outcome }}
+        run: |
+          {
+            echo "The scope run produced no valid scope; see run $RUN_URL."
+            if [ "$SCRUBBED" = success ] && [ -s .factory/model.txt ] && [ "$(head -n 1 .factory/model.txt)" != success ]; then
+              echo
+              echo "The model step ended in $(head -n 1 .factory/model.txt): $(tail -n +2 .factory/model.txt)"
+            fi
+            if [ -s "$RUNNER_TEMP/scope-check.txt" ]; then
+              echo
+              echo "The check said:"
+              echo
+              echo '```'
+              cat "$RUNNER_TEMP/scope-check.txt"
+              echo '```'
+            fi
+            if [ "$SCRUBBED" = success ] && [ -s .factory/comment.md ]; then
+              echo
+              cat .factory/comment.md
+            fi
+          } > "$RUNNER_TEMP/handoff.md"
+          gh issue comment "$ISSUE" --body-file "$RUNNER_TEMP/handoff.md"
+          gh issue edit "$ISSUE" --add-label ready-for-human

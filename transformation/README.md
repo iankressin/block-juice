@@ -7,16 +7,15 @@ Ethereum hex addresses are lowercased in staging. Solana and Bitcoin addresses a
 ## Subdirectories & Boundaries
 
 - models: [./models/README.md](./models/README.md) - The three layers: [staging](./models/staging/README.md), [intermediate](./models/intermediate/README.md) and [marts](./models/marts/README.md).
-- macros: [./macros/README.md](./macros/README.md) - The analysis window (`in_window`), token scope, shared flow aggregations, the test helpers `erc20_balance_pairs` and `reference_mismatches`, `fact_config` with the `reconcile` strategy for fact marts, and `index_state_readings` for raw-table indexes.
-- analyses: [./analyses/README.md](./analyses/README.md) - One SQL file per query a question runs, grouped by the `answers/<slug>/question.yaml` that names it.
+- macros: [./macros/README.md](./macros/README.md) - The analysis window (`in_window`), token scope, the test helper `erc20_balance_pairs`, `fact_config` with the `reconcile` strategy for fact marts, and `index_state_readings` for raw-table indexes.
+- analyses: [../answers/README.md](../answers/README.md) - One SQL file per query a question runs. They live in `answers/<slug>/analyses/`, outside this project, and dbt reads one answer's folder at a time.
 - benchmarks: [./benchmarks/README.md](./benchmarks/README.md) - `facts.py` and `state_models.py`, run by hand against a throwaway database or temporary relations.
-- `seeds/` (CSV seeds, with `seeds/reference/` for the factory's reference rows) and `tests/` (singular and reference tests) hold no models of their own.
+- `seeds/` (CSV seeds) and `tests/` (singular tests) hold no models of their own.
 
 ## Invariants
 
-- Raw tables live in `RAW_SCHEMA` (`raw`); every model builds in `DBT_SCHEMA` (`analytics`). dbt reads both from the environment, and falls back to those defaults when they are unset: `DBT_SCHEMA` in `profiles.yml`, `RAW_SCHEMA` in each staging `_<name>__sources.yml`. The `WAREHOUSE_*` settings have no defaults.
-- Staging builds views and marts build tables (`dbt_project.yml`). Intermediate models are ephemeral unless their folder sets `+materialized: view`.
-- Tests tagged `reference` stay out of Dagster and `bj answer` builds; run them with `dbt test --select tag:reference`.
+- Raw tables live in `RAW_SCHEMA` (`raw`); every model builds in `DBT_SCHEMA` (`analytics`). dbt reads both from the environment, and falls back to those defaults when they are unset: `DBT_SCHEMA` in `profiles.yml`, `RAW_SCHEMA` in each staging `_*__sources.yml`. The `WAREHOUSE_*` settings have no defaults.
+- Staging builds views and marts build tables (`dbt_project.yml`). Intermediate models build views by default (`intermediate: +materialized: view`), except four Polymarket models that build tables with `config(materialized='table')`: `int_polygon_polymarket_ctf_conditions`, `int_polygon_polymarket_ctf_exchange_v2_orders`, `int_polygon_polymarket_ctf_position_changes` and `int_polymarket_wallet_ledger` ([intermediate/polymarket](models/intermediate/polymarket/README.md)).
 
 ## Verification
 
@@ -27,7 +26,7 @@ Ethereum hex addresses are lowercased in staging. Solana and Bitcoin addresses a
 
 ## Adding a chain
 
-`bj new-source` already scaffolds the dbt sources YAML and a staging model that selects `id`, `data` and `_loaded_at` from that source, then regenerates `ingestion/sources.json`, which Dagster builds its `SOURCES` from. See `orchestration/pipeline/cli/new_source.py`. It does not add the chain to a mart, and it schedules nothing: `PIPELINES` in `orchestration/pipeline/schedules.py` stays a hand step.
+`bj new-source` already scaffolds a dbt sources YAML of its own, `_<source>__<table>__sources.yml`, and a staging model that selects `id`, `data` and `_loaded_at` from that source, then regenerates `ingestion/sources.json`, which Dagster builds its `SOURCES` from. See `orchestration/pipeline/cli/new_source.py`. It does not add the chain to a mart. Nothing needs scheduling: the mart's folder is already a pipeline.
 
 The remaining steps, by hand:
 

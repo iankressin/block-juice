@@ -740,3 +740,17 @@ unit_tests:
     expect:
       rows:
         - {asset_id: 1, symbol: ETH, decimals: 8, index_price: 3100, read_at: "2026-11-18 12:00:00+00"}
+  - name: trade_candle_gaps_are_zero_and_mark_candle_gaps_null
+    description: >-
+      Lighter leaves a zero field out, so a trade candle with no v, V or i had no trades: its volumes
+      and last_trade_id are 0. A mark candle never carries them, so they stay null there.
+    model: lighter_candles
+    given:
+      - input: ref('stg_lighter__candles')
+        rows:
+          - {id: "51:trade:1d:1794787200000", market_id: 51, price: trade, base_volume: null, quote_volume: null, last_trade_id: null}
+          - {id: "51:mark:1d:1794787200000", market_id: 51, price: mark, base_volume: null, quote_volume: null, last_trade_id: null}
+    expect:
+      rows:
+        - {id: "51:trade:1d:1794787200000", base_volume: 0, quote_volume: 0, last_trade_id: 0}
+        - {id: "51:mark:1d:1794787200000", base_volume: null, quote_volume: null, last_trade_id: null}

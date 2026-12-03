@@ -1,8 +1,11 @@
 import re
+from decimal import Decimal
 
 import pytest
 
 from pipeline.cli import BadInput, main
+from pipeline.analysis.reference import Reference
+from pipeline.analysis.specification import input_filters
 from pipeline.cli.question import Question, SourceInput, load_question
 
 USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
@@ -39,7 +42,7 @@ analyses: [eth_holders, eth_holders_by_day]
     assert question.analyses == ("eth_holders", "eth_holders_by_day")
 
 
-def test_analyses_default_to_the_slug_with_underscores(tmp_path):
+def test_analyses_default_to_the_headline(tmp_path):
     write_question(tmp_path, "eth-holders", "question: How many?\n")
     assert load_question(tmp_path, "eth-holders") == Question(
         slug="eth-holders",
@@ -50,7 +53,7 @@ def test_analyses_default_to_the_slug_with_underscores(tmp_path):
         window={},
         inputs=(),
         marts=(),
-        analyses=("eth_holders",),
+        analyses=("headline",),
     )
 
 
@@ -64,7 +67,7 @@ window: {{chain: ethereum, blocks: [26316189, 26340000]}}
 inputs:
   - {{name: transfers, strategy: history, source: ethereum.erc20_transfers, filter: {{tokens: ["{USDC}"]}}}}
   - {{name: everything, source: ethereum.erc20_transfers}}
-  - {{name: pools, strategy: history, filter: {{token: PEPE}}}}
+  - {{name: pools, strategy: history, filter: {{token: [PEPE]}}}}
 """,
     )
     question = load_question(tmp_path, "usdc-flows")
@@ -194,3 +197,130 @@ def test_a_bad_eval_window_fails_a_full_run_too(tmp_path):
     write_question(tmp_path, "q", "question: q\nwindow: {chain: ethereum, blocks: [100, 200]}\neval_window: {blocks: [150, 160]}\n")
     with pytest.raises(BadInput, match=re.escape("'eval_window.blocks' as [from, to] needs 'eval_window.chain'")):
         load_question(tmp_path, "q")
+
+
+INPUTS = """question: Which fills?
+inputs:
+  - name: fills
+    source: polygon.polymarket_ctf_exchange_v2
+    filter:
+      wallets: ["0x28C6c06298d514Db089934071355E5743bf21d60"]
+      coins: ["PURR/USDC", "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"]
+  - name: metadata
+    source: polymarket.markets
+"""
+
+
+def write_fills(tmp_path, text):
+    folder = tmp_path / "answers" / "fills"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "question.yaml").write_text(text)
+    return load_question(tmp_path, "fills")
+
+
+def test_input_filters_lowercase_hex_and_keep_other_values(tmp_path):
+    assert input_filters(write_fills(tmp_path, INPUTS)) == {"fills": {
+        "wallets": ["0x28c6c06298d514db089934071355e5743bf21d60"],
+        "coins": ["PURR/USDC", "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"],
+    }}
+
+
+@pytest.mark.parametrize(("written", "value"), [('"it\'s"', "it's"), ("'a\\b'", "a\\b")])
+def test_loading_refuses_a_filter_value_sql_would_misread(tmp_path, written, value):
+    with pytest.raises(BadInput, match=re.escape(f"answers/fills/question.yaml: 'inputs[0].filter.coins' holds {value!r}")):
+        write_fills(tmp_path, INPUTS.replace('"PURR/USDC"', written))
+
+
+@pytest.mark.parametrize(("written", "value"), [
+    ('"0x28C6c06298d514Db089934071355E5743bf21d60 "', "0x28C6c06298d514Db089934071355E5743bf21d60 "),
+    ('" 0xabc"', " 0xabc"),
+    ('"0xab cd"', "0xab cd"),
+    ('"0xabc\\n"', "0xabc\n"),
+])
+def test_loading_refuses_whitespace_in_a_hex_value(tmp_path, written, value):
+    with pytest.raises(BadInput, match=re.escape(f"answers/fills/question.yaml: 'inputs[0].filter.wallets' holds {value!r}")):
+        write_fills(tmp_path, INPUTS.replace('"0x28C6c06298d514Db089934071355E5743bf21d60"', written))
+
+
+def test_a_named_filter_on_an_input_with_no_source_is_checked_too(tmp_path):
+    text = "question: q\ninputs:\n  - name: holders\n    mart: latest_balances\n    filter: {wallets: [\"0xabc \"]}\n"
+    with pytest.raises(BadInput, match=re.escape("'inputs[0].filter.wallets' holds '0xabc '")):
+        write_fills(tmp_path, text)
+
+
+@pytest.mark.parametrize("filter_text", ['{wallets: "0xAbC"}', "{wallets: [0xAbC]}", '["0xabc"]'])
+def test_a_filter_must_be_lists_of_strings_on_an_input_with_no_source(tmp_path, filter_text):
+    text = f"question: q\ninputs:\n  - name: holders\n    mart: latest_balances\n    filter: {filter_text}\n"
+    with pytest.raises(BadInput, match=re.escape("inputs[0].filter")):
+        write_fills(tmp_path, text)
+
+
+@pytest.mark.parametrize("name", ["7", "[a]", '""'])
+def test_an_input_name_must_be_a_non_empty_string(tmp_path, name):
+    with pytest.raises(BadInput, match=re.escape("inputs[0].name")):
+        write_fills(tmp_path, f"question: q\ninputs:\n  - name: {name}\n    mart: latest_balances\n")
+
+
+def test_loading_refuses_two_filtered_inputs_with_one_name(tmp_path):
+    text = INPUTS.replace("name: metadata", "name: fills\n    filter: {wallets: []}")
+    with pytest.raises(BadInput, match=re.escape(
+            "answers/fills/question.yaml: 'inputs[1].name' is 'fills', which 'inputs[0]' also has; two inputs with a filter need two names")):
+        write_fills(tmp_path, text)
+
+
+def test_two_inputs_may_share_a_name_when_one_has_no_filter(tmp_path):
+    question = write_fills(tmp_path, INPUTS.replace("name: metadata", "name: fills"))
+    assert list(input_filters(question)) == ["fills"]
+
+
+def test_allow_narrowed_must_be_boolean(tmp_path):
+    folder = tmp_path / "answers" / "fills"
+    folder.mkdir(parents=True)
+    (folder / "question.yaml").write_text(
+        "question: Which fills?\ninputs: [{source: polygon.polymarket_ctf, allow_narrowed: sometimes}]\n")
+    with pytest.raises(BadInput, match=r"inputs\[0\].allow_narrowed' must be boolean"):
+        load_question(tmp_path, "fills")
+
+
+REFERENCED = """question: How much flowed?
+analyses: [headline, by_day]
+window: {chain: ethereum, blocks: [100, 200]}
+eval_window: {chain: ethereum, blocks: [100, 110]}
+reference:
+  analysis: by_day
+  key: [day, token]
+  value: amount
+  tolerance: {kind: relative, value: 0.001}
+"""
+
+
+def referenced(tmp_path, text=REFERENCED, rows="day,token,amount\n"):
+    folder = tmp_path / "answers" / "flows"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "question.yaml").write_text(text)
+    if rows is not None:
+        (folder / "reference.csv").write_text(rows)
+    return load_question(tmp_path, "flows")
+
+
+def test_a_reference_names_its_analysis_key_value_and_tolerance(tmp_path):
+    assert referenced(tmp_path).reference == Reference("by_day", ("day", "token"), "amount", "relative", Decimal("0.001"))
+
+
+@pytest.mark.parametrize("old, new, message", [
+    ("analysis: by_day", "analysis: by_week", "'reference.analysis' must be one of the analyses"),
+    ("key: [day, token]", "key: []", "'reference.key'"),
+    ("value: amount", "value: day", "'reference.value'"),
+    ("kind: relative", "kind: loose", "'reference.tolerance.kind' must be absolute or relative"),
+    ("value: 0.001", "value: -1", "'reference.tolerance.value'"),
+    ("eval_window: {chain: ethereum, blocks: [100, 110]}\n", "", "'reference' needs 'eval_window'"),
+    ("  value: amount", "  value: amount\n  colour: red", "'reference' has unknown key 'colour'"),
+])
+def test_a_malformed_reference_is_bad_input(tmp_path, old, new, message):
+    with pytest.raises(BadInput, match=message):
+        referenced(tmp_path, REFERENCED.replace(old, new))
+
+
+def test_a_reference_without_its_csv_is_bad_input(tmp_path):
+    with pytest.raises(BadInput, match="answers/flows/reference.csv does not exist"):
+        referenced(tmp_path, rows=None)

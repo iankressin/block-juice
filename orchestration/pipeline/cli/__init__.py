@@ -90,6 +90,13 @@ def _report(args: argparse.Namespace) -> int:
 
 
 def _questions(args: argparse.Namespace) -> int:
+    if args.affected is not None:
+        from pipeline.cli import affected
+
+        if args.slug is not None:
+            raise BadInput("bj questions --affected lists every answer; omit the slug")
+        return affected.run(REPO_ROOT, args.affected)
+
     from pipeline.cli import catalog
 
     return catalog.run(REPO_ROOT, args.slug, as_json=args.json, check=args.check)
@@ -118,6 +125,7 @@ def parser() -> argparse.ArgumentParser:
     output = questions.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="print the catalog as JSON")
     output.add_argument("--check", action="store_true", help="validate that every analysis has one question")
+    output.add_argument("--affected", metavar="REF", help="list the answers built from each file changed since REF")
     questions.set_defaults(run=_questions)
 
     demo = commands.add_parser(
@@ -172,7 +180,8 @@ def parser() -> argparse.ArgumentParser:
         description="Prints, as JSON, each stream source's START_BLOCK and the file that sets it, the cursor "
         "Pipes keeps in the warehouse, its addresses.json as the filter, and covered: [START_BLOCK, cursor], "
         "or null before its first run. A stream source is an entry of ingestion/sources.json whose package's "
-        ".env.example sets START_BLOCK. With <source>.<table>, prints that source alone.",
+        ".env.example sets START_BLOCK. With <source>.<table>, prints that source alone. A source with load scopes "
+        "also lists each under scopes: its name, start block, the file that sets it, its cursor and its filter.",
     )
     coverage.add_argument("source", metavar="<source>.<table>", nargs="?")
     coverage.set_defaults(run=_coverage)
@@ -214,9 +223,9 @@ def parser() -> argparse.ArgumentParser:
         "new-source",
         help="add a source: copy a source package, add its dbt source, regenerate ingestion/sources.json",
         description="Copies ingestion/sources/<package> to a new package for <source>.<table>, adds the table "
-        "to the dbt sources of <source> with a staging model, then runs pnpm install and pnpm generate-sources "
+        "to the dbt sources of <source> in a file of its own, _<source>__<table>__sources.yml, with a staging model, then runs pnpm install and pnpm generate-sources "
         "in ingestion/, which rewrites ingestion/sources.json, the list Dagster builds its SOURCES from. "
-        "Reading the source from a mart and scheduling it in PIPELINES stay hand steps: see Adding a chain "
+        "Reading the source from a mart stays a hand step: see Adding a chain "
         "in transformation/README.md.",
     )
     new_source.add_argument("source")
