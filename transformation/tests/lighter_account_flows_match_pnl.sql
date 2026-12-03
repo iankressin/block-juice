@@ -6,13 +6,18 @@
 -- A day counts only when its whole span lies in the window the account-log source loaded, from its
 -- checkpoint's origin to its last read, and the 1d series has points at both midnights that bound it. A day
 -- with no movements still counts and must show no change. It warns, not fails: the series may lag a run.
--- A source run on a new START_TIME writes a new checkpoint, so each account's latest one sets its window.
+-- A source run on a new START_TIME writes a new checkpoint, so each account's latest one sets its window. The
+-- window starts no earlier than the Explorer's history, at batch 28910's first block (NOTES.md, L11): a
+-- START_TIME before it loads no earlier log, so those days would compare Lighter's flows with no movements.
 {{ config(severity='warn') }}
 
 with windows as (
     select distinct on (checkpoint.value ->> 'account_index')
         (checkpoint.value ->> 'account_index')::bigint as account_index,
-        to_timestamp((checkpoint.value ->> 'origin')::bigint / 1000.0) as window_start,
+        greatest(
+            to_timestamp((checkpoint.value ->> 'origin')::bigint / 1000.0),
+            '2025-08-25 15:28:03.691073+00'::timestamptz
+        ) as window_start,
         to_timestamp((checkpoint.value ->> 'read_at')::bigint / 1000.0) as window_end
     from {{ raw_checkpoints() }} as checkpoint
     where checkpoint.source_table = 'lighter_account_logs'

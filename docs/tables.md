@@ -699,7 +699,7 @@ One row per account, resolution and point time. Every column but `volume` is a r
 | `pool_total_shares` | numeric | Pool shares held. |
 | `volume` | numeric | Trading volume in the period. |
 
-The warn test `lighter_account_flows_match_pnl` checks the account log against these points. For each UTC day inside the window the log source loaded, it sets the day's change in `inflow`, `outflow`, `spot_inflow` and `spot_outflow` against the USDC movements in `lighter_account_movements` that day, and lists each account, day and field that differs.
+The warn test `lighter_account_flows_match_pnl` checks the account log against these points. For each UTC day inside the window the log source loaded, and not before the Explorer's history begins on 2025-08-25, it sets the day's change in `inflow`, `outflow`, `spot_inflow` and `spot_outflow` against the USDC movements in `lighter_account_movements` that day, and lists each account, day and field that differs.
 
 ## Lighter account ledger
 
