@@ -176,7 +176,11 @@ test("loads the listed accounts' trades from each day file, keyed by trade id", 
 
   const records = recordsOf(batches);
   assert.deepEqual(records.map((r) => r.id), ["40627877458", "40627877460"]);
-  assert.deepEqual(records.map((r) => r.callId), ["trades:2026-11-15#0", "trades:2026-11-16#0"]);
+  // The call id names the filter, so a day that fails stays owed to it.
+  assert.deepEqual(records.map((r) => r.callId.replace(/@[0-9a-f]{12}#/, "@<filter>#")), [
+    "trades:2026-11-15@<filter>#0",
+    "trades:2026-11-16@<filter>#0",
+  ]);
   // As Lighter sent it: 64-bit integers as strings, no unit conversion.
   assert.deepEqual(records[0]!.data, {
     id: "40627877458",
