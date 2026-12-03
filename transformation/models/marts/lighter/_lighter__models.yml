@@ -727,3 +727,16 @@ unit_tests:
         - {role: funding_fee_rebate, account_index: 713888, read_at: "2026-11-17 12:00:00+00"}
         - {role: market_maker_incentive, account_index: 723106, read_at: "2026-11-17 12:00:00+00"}
         - {role: fee_collector, account_index: 281474976496476, read_at: "2026-11-17 12:00:00+00"}
+  - name: assets_keep_the_latest_reading
+    description: >-
+      ETH, asset 1, is read on 2026-11-17 and again on 2026-11-18, with index_price 3000 and then 3100.
+      The one row left is the reading of 2026-11-18, at 3100.
+    model: lighter_assets
+    given:
+      - input: ref('stg_lighter__assets')
+        rows:
+          - {id: "1:1794916800000", read_at: "2026-11-17 12:00:00+00", asset_id: 1, symbol: ETH, decimals: 8, index_price: 3000}
+          - {id: "1:1795003200000", read_at: "2026-11-18 12:00:00+00", asset_id: 1, symbol: ETH, decimals: 8, index_price: 3100}
+    expect:
+      rows:
+        - {asset_id: 1, symbol: ETH, decimals: 8, index_price: 3100, read_at: "2026-11-18 12:00:00+00"}

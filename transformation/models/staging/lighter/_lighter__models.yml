@@ -165,3 +165,102 @@ unit_tests:
     expect:
       rows:
         - {id: "313004:1794917813000", account_index: 313004, read_at: "2026-11-17 12:16:53+00", collateral: 97972.003001, total_asset_value: 97971.578287, transaction_time: "2026-11-17 12:16:50.524549+00"}
+
+  # 693073's deposit of 2026-11-16 and its logs/{hash} reply, block 389893328 and batch 269235
+  # (catalog/vendors/lighter/NOTES.md, Account logs). The lighter-account-logs source keeps both in one raw table.
+  - name: account_logs_keep_only_log_rows
+    description: >-
+      The raw table holds 693073's deposit twice: as a log row, keyed log:693073:<hash>, and as a detail
+      row, keyed detail:<hash>, with its block and batch. Only the log row is a ledger entry, and its
+      pubdata is the one l1_deposit_pubdata_v2 object.
+    model: stg_lighter__account_logs
+    given:
+      - input: source('lighter', 'account_logs')
+        rows: &lighter_account_log_rows
+          - id: "log:693073:00000000001e5aa83d00000130000000000000000000000000000000000000000000000000000000"
+            data: '{"account_index": 693073, "entry": {"tx_type": "L1Deposit", "hash": "00000000001e5aa83d00000130000000000000000000000000000000000000000000000000000000", "time": "2026-11-16T11:09:41.462Z", "pubdata": {"l1_deposit_pubdata_v2": {"account_index": "693073", "l1_address": "0x3a17bDE82706aaF297A0d721D5c31E4EB3c48B65", "asset_index": "USDC", "route_type": "PERPS", "accepted_amount": "4655.780000"}}, "pubdata_type": "L1DepositV2", "status": "executed"}}'
+          - id: "detail:00000000001e5aa83d00000130000000000000000000000000000000000000000000000000000000"
+            data: '{"tx_type": "L1Deposit", "hash": "00000000001e5aa83d00000130000000000000000000000000000000000000000000000000000000", "time": "2026-11-16T11:09:41.462Z", "pubdata": {"l1_deposit_pubdata_v2": {"account_index": "693073", "l1_address": "0x3a17bDE82706aaF297A0d721D5c31E4EB3c48B65", "asset_index": "USDC", "route_type": "PERPS", "accepted_amount": "4655.780000"}}, "pubdata_type": "L1DepositV2", "status": "executed", "block_number": 389893328, "batch_number": 269235}'
+    expect:
+      rows:
+        - id: "log:693073:00000000001e5aa83d00000130000000000000000000000000000000000000000000000000000000"
+          account_index: 693073
+          hash: "00000000001e5aa83d00000130000000000000000000000000000000000000000000000000000000"
+          tx_type: L1Deposit
+          pubdata_type: L1DepositV2
+          log_time: "2026-11-16 11:09:41.462+00"
+          status: executed
+          pubdata: '{"account_index": "693073", "l1_address": "0x3a17bDE82706aaF297A0d721D5c31E4EB3c48B65", "asset_index": "USDC", "route_type": "PERPS", "accepted_amount": "4655.780000"}'
+
+  - name: account_log_details_keep_only_detail_rows
+    description: >-
+      The same two rows. Only the detail row is a logs/{hash} reply, so the one row left puts the deposit
+      in block 389893328 and batch 269235.
+    model: stg_lighter__account_log_details
+    given:
+      - input: source('lighter', 'account_logs')
+        rows: *lighter_account_log_rows
+    expect:
+      rows:
+        - {id: "detail:00000000001e5aa83d00000130000000000000000000000000000000000000000000000000000000", hash: "00000000001e5aa83d00000130000000000000000000000000000000000000000000000000000000", block_number: 389893328, batch_number: 269235, status: executed}
+
+  # The first hour stats/tx lists (catalog/vendors/lighter/NOTES.md, Explorer).
+  - name: tx_stats_read_each_point_by_position
+    description: >-
+      The point [1759363200, 3571651, 3571652] is the hour from 2025-10-02 00:00 UTC, with 3571651 txs and
+      3571652 user operations. Every point Lighter sent up to 2026-12-03 has equal counts, so the user-op
+      count here is one higher, which tells the two columns apart.
+    model: stg_lighter__tx_stats
+    given:
+      - input: source('lighter', 'tx_stats')
+        rows:
+          - id: "1759363200"
+            data: '{"types": ["timestamp", "count", "uopsCount"], "point": [1759363200, 3571651, 3571652]}'
+    expect:
+      rows:
+        - {id: "1759363200", hour: "2025-10-02 00:00:00+00", tx_count: 3571651, uops_count: 3571652}
+
+  # USDC as assetDetails lists it (catalog/vendors/lighter/vendor.yaml, asset_details).
+  - name: asset_read_at_is_milliseconds
+    description: >-
+      The run read USDC, asset 3 with 6 decimals, at 1794916800123 ms, which is 2026-11-17 12:00:00.123
+      UTC, so no digit of the milliseconds is lost.
+    model: stg_lighter__assets
+    given:
+      - input: source('lighter', 'assets')
+        rows:
+          - id: "3:1794916800123"
+            data: '{"read_at": 1794916800123, "asset": {"asset_id": 3, "symbol": "USDC", "decimals": 6}}'
+    expect:
+      rows:
+        - {id: "3:1794916800123", read_at: "2026-11-17 12:00:00.123+00", asset_id: 3, symbol: USDC, decimals: 6}
+
+  # The reply of 2026-11-17 (catalog/vendors/lighter/vendor.yaml, system_config).
+  - name: system_config_read_at_is_milliseconds
+    description: >-
+      The run read the config at 1794916800123 ms, which is 2026-11-17 12:00:00.123 UTC. Each of the five
+      system accounts comes out as its index.
+    model: stg_lighter__system_config
+    given:
+      - input: source('lighter', 'system_config')
+        rows:
+          - id: "1794916800123"
+            data: '{"read_at": 1794916800123, "config": {"liquidity_pool_index": 281474976710654, "staking_pool_index": 281474976624800, "funding_fee_rebate_account_index": 713888, "market_maker_incentive_account_index": 723106, "fee_collector_account_index": 281474976496476}}'
+    expect:
+      rows:
+        - {id: "1794916800123", read_at: "2026-11-17 12:00:00.123+00", liquidity_pool_index: 281474976710654, staking_pool_index: 281474976624800, funding_fee_rebate_account_index: 713888, market_maker_incentive_account_index: 723106, fee_collector_account_index: 281474976496476}
+
+  # The LLP as publicPoolsMetadata lists it (catalog/vendors/lighter/vendor.yaml, public_pools_metadata).
+  - name: public_pool_read_at_is_milliseconds
+    description: >-
+      The run read the LLP, account 281474976710654 of account_type 3, at 1794916800123 ms, which is
+      2026-11-17 12:00:00.123 UTC.
+    model: stg_lighter__public_pools
+    given:
+      - input: source('lighter', 'public_pools')
+        rows:
+          - id: "281474976710654:1794916800123"
+            data: '{"read_at": 1794916800123, "pool": {"account_index": 281474976710654, "account_type": 3}}'
+    expect:
+      rows:
+        - {id: "281474976710654:1794916800123", read_at: "2026-11-17 12:00:00.123+00", account_index: 281474976710654, account_type: 3}
