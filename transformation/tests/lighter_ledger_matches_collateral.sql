@@ -20,10 +20,13 @@
 --     with the accounts it lists. A market's first fill with a position_before other than 0 opens a gap
 --     from the start of time. The chain comes from lighter_account_fills, not from the ledger;
 --   - neither reading holds a position other than 0 in a market with no loaded fills for the account,
---     whose funding and trades the ledger cannot hold.
+--     whose funding and trades the ledger cannot hold;
+--   - neither reading holds a position other than 0 in a market that lacks a loaded rate at an hour mark
+--     between them: int_lighter_funding_payments gives that mark no row. A loaded rate of 0 is a rate.
 -- What it cannot see: unloaded trades that leave the position where it was, either between two fills that
 -- still chain or in a market with no loaded fills where the account holds nothing at either reading. Their
--- pnl and fees move collateral with no ledger row, and the pair lists.
+-- pnl and fees move collateral with no ledger row, and the pair lists. Nor a missing rate for a position
+-- opened and closed between the readings, which lists the pair too.
 -- The sum is the difference of the USDC perps cumulative_amount carried to each reading. cumulative_amount
 -- gives rows at one time the same total, so the row a reading takes holds every row at or before read_at.
 -- Readings, ledger rows and the edges of gaps are sorted together per account, and running counts give
@@ -192,6 +195,26 @@ pairs as (
     window by_reading as (partition by account_index order by read_at)
 ),
 
+unrated as (
+    select distinct pairs.account_index, pairs.read_at
+    from pairs
+    inner join {{ ref('lighter_account_position_snapshots') }} as snapshots
+        on snapshots.account_index = pairs.account_index
+        and snapshots.read_at in (pairs.previous_read_at, pairs.read_at)
+        and snapshots.position <> 0
+    cross join lateral generate_series(
+        (date_trunc('hour', pairs.previous_read_at at time zone 'UTC') + interval '1 hour') at time zone 'UTC',
+        pairs.read_at,
+        interval '1 hour'
+    ) as mark (funding_time)
+    where not exists (
+        select 1
+        from {{ ref('lighter_funding_rates') }} as rates
+        where rates.market_id = snapshots.market_id
+            and rates.funding_time = mark.funding_time
+    )
+),
+
 compared as (
     select
         pairs.account_index,
@@ -224,6 +247,12 @@ compared as (
             from unloaded_positions
             where unloaded_positions.account_index = pairs.account_index
                 and unloaded_positions.read_at in (pairs.previous_read_at, pairs.read_at)
+        )
+        and not exists (
+            select 1
+            from unrated
+            where unrated.account_index = pairs.account_index
+                and unrated.read_at = pairs.read_at
         )
 )
 
