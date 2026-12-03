@@ -60,3 +60,46 @@ models:
         data_tests: [not_null]
       - name: slot_market_id
         data_tests: [not_null]
+
+unit_tests:
+  - name: market_times_are_read_from_milliseconds
+    description: >-
+      A run read ETH at 1794999600000 ms, which is 2026-11-18 11:00 UTC. Lighter sends created_at as a
+      string of Unix ms, so "1735689600000" is 2025-01-01 00:00 UTC.
+    model: stg_lighter__markets
+    given:
+      - input: source('lighter', 'markets')
+        rows:
+          - id: "0:1794999600000"
+            data: '{"read_at":1794999600000,"market":{"market_id":0,"symbol":"ETH","market_type":"perp","size_decimals":4,"price_decimals":2,"supported_quote_decimals":6,"created_at":"1735689600000"}}'
+    expect:
+      rows:
+        - {market_id: 0, read_at: "2026-11-18 11:00:00+00", created_at: "2025-01-01 00:00:00+00"}
+
+  - name: candle_open_time_is_read_from_milliseconds
+    description: >-
+      The ETH 1h mark candle of P5 in catalog/vendors/lighter/NOTES.md has t 1792220400000 ms, so it
+      opens at 2026-10-17 07:00 UTC, with open 2432 and close 2433.88.
+    model: stg_lighter__candles
+    given:
+      - input: source('lighter', 'candles')
+        rows:
+          - id: "0:mark:1h:1792220400000"
+            data: '{"market_id":0,"symbol":"ETH","price":"mark","resolution":"1h","candle":{"t":1792220400000,"o":2432,"h":2436.92,"l":2429.44,"c":2433.88}}'
+    expect:
+      rows:
+        - {id: "0:mark:1h:1792220400000", open_time: "2026-10-17 07:00:00+00", open: 2432, close: 2433.88}
+
+  - name: trade_times_are_read_from_milli_and_microseconds
+    description: >-
+      Trade 40627877458 ran at 2026-11-16 00:36:33 UTC. The file gives timestamp in Unix ms and
+      transaction_time in Unix µs, so 1794789393000 and 1794789393000000 both read as that second.
+    model: stg_lighter__trades
+    given:
+      - input: source('lighter', 'trades')
+        rows:
+          - id: "40627877458"
+            data: '{"id":40627877458,"timestamp":1794789393000,"transaction_time":1794789393000000,"market_id":0,"public_market_index":0,"size":3491,"price":181952,"usdc_amount":635194432}'
+    expect:
+      rows:
+        - {trade_id: 40627877458, trade_time: "2026-11-16 00:36:33+00", transaction_time: "2026-11-16 00:36:33+00", size_raw: 3491}
