@@ -455,7 +455,7 @@ The `lighter` pipeline builds it from the call source `lighter-candles`, which r
 | `base_volume` | numeric | Volume in base units. Null on a mark candle. A trade candle with no trades is 0. |
 | `quote_volume` | numeric | Volume in USDC. Null on a mark candle. |
 | `last_trade_id` | bigint | The last trade id in the bucket. Null on a mark candle. |
-| `samples` | bigint | How many mark-price samples the bucket holds. Null on a trade candle. |
+| `samples` | bigint | A mark candle's `sc` as Lighter sends it. Its meaning is not proven, and the same bucket gives another value when the request asks for another window. Null on a trade candle. |
 
 ## Lighter funding rates
 
