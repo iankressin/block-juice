@@ -40,6 +40,13 @@ The analyses below are in each answer's `analyses/` folder.
   - Analyses: `headline`, `by_wallet`.
   - Reads `latest_balances` (`chain = 'solana'`, `asset_type = 'native'`). The window is `at: latest`, so no window macro.
 
+### Arbitrum flows
+
+- `ansem-arbitrum-usdc-flows-2026-11-24`: native USDC flows of the receiving wallet and five hop wallets.
+  - Analyses: `headline`, `by_wallet`, `by_flow`, `by_sender`.
+  - Reads `erc20_wallet_flows` and `tokens`. Window through `in_window()`.
+  - Reference: `reference.csv`, checked against `by_flow`.
+
 ### DEX
 
 - `uni-v3-uni-swaps-2026-10-15`: how many Uniswap v3 swaps traded UNI on Ethereum on 2026-10-15, and their UNI volume.
