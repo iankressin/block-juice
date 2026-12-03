@@ -38,8 +38,8 @@ type Answers = { "1d"?: (account: number) => Reply; "1h"?: (account: number) => 
 
 const ok = (resolution: string, points: unknown[]): Reply => ({ status: 200, body: { code: 200, resolution, pnl: points } });
 
-/** Lighter's pnl endpoint on a local port, answering each resolution as `answers` says. */
-async function fakeLighter(t: TestContext, answers: Answers) {
+/** Lighter's pnl endpoint on a local port, answering each resolution as `answers` says, and accountsByL1Address as `lookups` says. */
+async function fakeLighter(t: TestContext, answers: Answers, lookups: Record<string, Reply> = {}) {
   const requests: URLSearchParams[] = [];
   const server = createServer((req, res) => {
     const url = new URL(req.url!, "http://lighter");
@@ -48,6 +48,8 @@ async function fakeLighter(t: TestContext, answers: Answers) {
     if (url.pathname === "/api/v1/pnl") {
       const make = answers[url.searchParams.get("resolution") as "1d" | "1h"];
       if (make) answer = make(Number(url.searchParams.get("value")));
+    } else if (url.pathname === "/api/v1/accountsByL1Address") {
+      answer = lookups[url.searchParams.get("l1_address")!] ?? answer;
     }
     res.writeHead(answer.status, { "content-type": "application/json" }).end(JSON.stringify(answer.body));
   });
@@ -211,4 +213,26 @@ test("a reply in an unexpected shape fails the call", async (t) => {
   const [failed] = (await run(url)).flatMap((b) => b.failed);
   assert.equal(failed!.id, "pnl:313004:1d");
   assert.match(failed!.error, /unexpected shape/);
+});
+
+test("a failed L1 address lookup waits as a dead letter, and the listed accounts' series load", async (t) => {
+  const address = "0x2222222222222222222222222222222222222222";
+  await addressesHold(t, { accounts: [313004], l1_addresses: [address] });
+  const down = { status: 503, body: { code: 503, message: "service unavailable" } };
+  const { url } = await fakeLighter(t, { "1d": () => ok("1d", [point(MIDNIGHT)]), "1h": () => ok("1h", []) }, { [address]: down });
+  const batches = await run(url);
+  assert.deepEqual(batches.flatMap((b) => b.records).map((r) => r.id), [`313004:1d:${MIDNIGHT}`]);
+  const failed = batches.flatMap((b) => b.failed);
+  assert.deepEqual(failed.map((f) => [f.id, f.call]), [[`l1_address:${address}`, { kind: "l1_address", l1_address: address }]]);
+});
+
+test("a retried L1 address lookup loads the address's sub-accounts and clears its dead letter", async (t) => {
+  const address = "0x2222222222222222222222222222222222222222";
+  await addressesHold(t, { accounts: [313004] });
+  const found = { status: 200, body: { code: 200, l1_address: address, sub_accounts: [{ index: 700001 }] } };
+  const { url } = await fakeLighter(t, { "1d": () => ok("1d", [point(MIDNIGHT)]), "1h": () => ok("1h", []) }, { [address]: found });
+  const batches = await run(url, [{ kind: "l1_address", l1_address: address }]);
+  assert.deepEqual(batches.flatMap((b) => b.records).map((r) => r.id), [`313004:1d:${MIDNIGHT}`, `700001:1d:${MIDNIGHT}`]);
+  assert.ok(batches.flatMap((b) => b.succeededCallIds ?? []).includes(`l1_address:${address}`));
+  assert.deepEqual(batches.flatMap((b) => b.failed), []);
 });

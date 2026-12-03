@@ -117,12 +117,14 @@ const trades = (count: number, newest: number, stepMs = MINUTE, first = 0) =>
  */
 async function fakeLighter(
   t: TestContext,
-  { logs, afterPage, page, detail, subAccounts = {} }: {
+  { logs, afterPage, page, detail, subAccounts = {}, down = [] }: {
     logs: Record<number, Entry[]>;
     afterPage?: (account: number, offset: number) => void;
     page?: (account: number, offset: number) => Reply | undefined;
     detail?: (hash: string) => Reply | undefined;
     subAccounts?: Record<string, number[]>;
+    /** L1 addresses whose lookup answers 503. */
+    down?: string[];
   },
 ) {
   const fake = {
@@ -152,9 +154,11 @@ async function fakeLighter(
     } else if (url.pathname === "/api/v1/accountsByL1Address") {
       const address = url.searchParams.get("l1_address")!;
       const indexes = subAccounts[address];
-      answer = indexes
-        ? { status: 200, body: { code: 200, l1_address: address, sub_accounts: indexes.map((index) => ({ index })) } }
-        : { status: 400, body: { code: 21100, message: "account not found" } };
+      answer = down.includes(address)
+        ? { status: 503, body: { code: 503, message: "service unavailable" } }
+        : indexes
+          ? { status: 200, body: { code: 200, l1_address: address, sub_accounts: indexes.map((index) => ({ index })) } }
+          : { status: 400, body: { code: 21100, message: "account not found" } };
     } else {
       answer = { status: 404, body: { error: "not found" } };
     }
@@ -392,6 +396,31 @@ test("an L1 address in addresses.json walks each of its sub-accounts", async (t)
 
   assert.deepEqual(fake.pages.map((p) => p.account), [313004, 700001, 700002]);
   assert.deepEqual(logIds(batches), [...idsOf(313004, logs[313004]), ...idsOf(700001, logs[700001]), ...idsOf(700002, logs[700002])]);
+});
+
+test("a failed L1 address lookup waits as a dead letter, and the listed accounts are still walked", async (t) => {
+  const address = "0x2222222222222222222222222222222222222222";
+  await addressesHold(t, { accounts: [313004], l1_addresses: [address] });
+  const logs = { 313004: trades(1, NOW, MINUTE, 1) };
+  const fake = await fakeLighter(t, { logs, down: [address] });
+
+  const batches = await run(fake.url, { start: NOW - DAY });
+
+  assert.deepEqual(logIds(batches), idsOf(313004, logs[313004]));
+  assert.deepEqual(failures(batches).map((f) => [f.id, f.call]), [[`l1_address:${address}`, { kind: "l1_address", l1_address: address }]]);
+});
+
+test("a retried L1 address lookup walks the address's sub-accounts and clears its dead letter", async (t) => {
+  const address = "0x2222222222222222222222222222222222222222";
+  await addressesHold(t, { accounts: [313004] });
+  const logs = { 313004: trades(1, NOW, MINUTE, 1), 700001: trades(1, NOW, MINUTE, 2) };
+  const fake = await fakeLighter(t, { logs, subAccounts: { [address]: [700001] } });
+
+  const batches = await run(fake.url, { start: NOW - DAY, retry: [{ kind: "l1_address", l1_address: address }] });
+
+  assert.deepEqual(logIds(batches), [...idsOf(313004, logs[313004]), ...idsOf(700001, logs[700001])]);
+  assert.ok(batches.flatMap((b) => b.succeededCallIds ?? []).includes(`l1_address:${address}`));
+  assert.deepEqual(failures(batches), []);
 });
 
 test("a transfer between two listed accounts is written under each account", async (t) => {

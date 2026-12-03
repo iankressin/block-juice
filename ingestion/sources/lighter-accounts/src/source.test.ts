@@ -32,10 +32,10 @@ const account = (index: number) => ({
 
 type Reply = { status: number; body: unknown };
 
-/** Lighter's account and accountsByL1Address on a local port. Indexes in `unknown` answer 29404. */
+/** Lighter's account and accountsByL1Address on a local port. Indexes in `unknown` answer 29404, addresses in `down` 503. */
 async function fakeLighter(
   t: TestContext,
-  { unknown = [], subAccounts = {} }: { unknown?: number[]; subAccounts?: Record<string, number[]> } = {},
+  { unknown = [], subAccounts = {}, down = [] }: { unknown?: number[]; subAccounts?: Record<string, number[]>; down?: string[] } = {},
 ) {
   const requests: string[] = [];
   const server = createServer((req, res) => {
@@ -50,9 +50,11 @@ async function fakeLighter(
     } else if (url.pathname === "/api/v1/accountsByL1Address") {
       const address = url.searchParams.get("l1_address")!;
       const indexes = subAccounts[address];
-      answer = indexes
-        ? { status: 200, body: { code: 200, l1_address: address, sub_accounts: indexes.map((index) => ({ index })) } }
-        : { status: 400, body: { code: 21100, message: "account not found" } };
+      answer = down.includes(address)
+        ? { status: 503, body: { code: 503, message: "service unavailable" } }
+        : indexes
+          ? { status: 200, body: { code: 200, l1_address: address, sub_accounts: indexes.map((index) => ({ index })) } }
+          : { status: 400, body: { code: 21100, message: "account not found" } };
     } else {
       answer = { status: 404, body: { error: "not found" } };
     }
@@ -129,4 +131,24 @@ test("an L1 address reads each of its sub-accounts", async (t) => {
   const batches = await run(url);
   assert.deepEqual(batches.flatMap((b) => b.records).map((r) => r.id), [`313004:${NOW}`, `700001:${NOW}`, `700002:${NOW}`]);
   assert.equal(requests.filter((r) => r.startsWith("/api/v1/account?")).length, 3);
+});
+
+test("a failed L1 address lookup waits as a dead letter, and the listed accounts are still read", async (t) => {
+  const address = "0x2222222222222222222222222222222222222222";
+  await addressesHold(t, { accounts: [313004], l1_addresses: [address] });
+  const { url } = await fakeLighter(t, { down: [address] });
+  const batches = await run(url);
+  assert.deepEqual(batches.flatMap((b) => b.records).map((r) => r.id), [`313004:${NOW}`]);
+  const failed = batches.flatMap((b) => b.failed);
+  assert.deepEqual(failed.map((f) => [f.id, f.call]), [[`l1_address:${address}`, { kind: "l1_address", l1_address: address }]]);
+});
+
+test("a retried L1 address lookup reads the address's sub-accounts and clears its dead letter", async (t) => {
+  const address = "0x2222222222222222222222222222222222222222";
+  await addressesHold(t, { accounts: [313004] });
+  const { url } = await fakeLighter(t, { subAccounts: { [address]: [700001] } });
+  const batches = await run(url, [{ kind: "l1_address", l1_address: address }]);
+  assert.deepEqual(batches.flatMap((b) => b.records).map((r) => r.id), [`313004:${NOW}`, `700001:${NOW}`]);
+  assert.deepEqual(batches.flatMap((b) => b.succeededCallIds ?? []), [`l1_address:${address}`]);
+  assert.deepEqual(batches.flatMap((b) => b.failed), []);
 });

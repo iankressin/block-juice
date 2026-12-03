@@ -2,6 +2,8 @@ import { DAY_MS, describeError, readJson, systemClock, uniqueBy, type Clock, typ
 import {
   accountsFileSchema,
   createLighterClient,
+  isL1AddressCall,
+  l1AddressCallSchema,
   lighterEnv,
   resolveAccounts,
 } from "@ingestion/lib/lighter";
@@ -21,14 +23,16 @@ export type LighterPnlEnv = z.infer<typeof pnlEnv>;
 
 const RESOLUTIONS = ["1d", "1h"] as const;
 
-const callSchema = z.object({
+const seriesCallSchema = z.object({
   kind: z.literal("pnl"),
   account_index: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   resolution: z.enum(RESOLUTIONS),
 });
+const callSchema = z.discriminatedUnion("kind", [seriesCallSchema, l1AddressCallSchema]);
 export type PnlCall = z.infer<typeof callSchema>;
+type SeriesCall = z.infer<typeof seriesCallSchema>;
 
-const callId = (call: PnlCall) => `pnl:${call.account_index}:${call.resolution}`;
+const callId = (call: SeriesCall) => `pnl:${call.account_index}:${call.resolution}`;
 
 // Lighter's 1h series covers just under 10 days and answers 22403 for more (catalog/vendors/lighter/NOTES.md,
 // Account value). 7 days stays well inside it.
@@ -41,7 +45,8 @@ const pnlReply = z.object({ pnl: z.array(z.looseObject({ timestamp: z.number().i
 // calls. Each point is kept as sent, in a record keyed by account, resolution and time: a later run writes
 // the same row again, and a point Lighter corrects replaces the old one. Lighter ends a series with a point
 // at the request time. That point is open, so it waits for the next run, even when the request time falls
-// on the resolution's boundary.
+// on the resolution's boundary. A failed L1 address lookup waits as a dead letter of its own, and the
+// run still reads the accounts it knows.
 export const pnlSource = (clock: Clock = systemClock): Source<LighterPnlEnv, PnlCall> => ({
   name: "lighter",
   table: "pnl",
@@ -55,10 +60,12 @@ export const pnlSource = (clock: Clock = systemClock): Source<LighterPnlEnv, Pnl
     const nowMs = clock.now();
     const endS = Math.floor(nowMs / 1000);
     const startMs = { "1d": Math.floor(env.START_TIME / DAY_MS) * DAY_MS, "1h": Math.max(env.START_TIME, nowMs - HOURLY_LOOKBACK_MS) };
-    const own = (await resolveAccounts(lighter, file.data)).flatMap((account_index) =>
-      RESOLUTIONS.map((resolution): PnlCall => ({ kind: "pnl", account_index, resolution })),
+    const { accounts, lookups } = await resolveAccounts(lighter, file.data, retry.filter(isL1AddressCall));
+    if (lookups) yield lookups;
+    const own = accounts.flatMap((account_index) =>
+      RESOLUTIONS.map((resolution): SeriesCall => ({ kind: "pnl", account_index, resolution })),
     );
-    for (const call of uniqueBy([...own, ...retry], callId)) {
+    for (const call of uniqueBy([...own, ...retry.filter((call) => call.kind === "pnl")], callId)) {
       try {
         const query = {
           by: "index",

@@ -4,6 +4,8 @@ import {
   createExplorerClient,
   createLighterClient,
   DETAIL_TYPES,
+  isL1AddressCall,
+  l1AddressCallSchema,
   LEDGER_TYPES,
   lighterEnv,
   lighterExplorerEnv,
@@ -34,12 +36,13 @@ const walkCallSchema = z.object({
   since: z.number().int(),
 });
 const detailCallSchema = z.object({ kind: z.literal("detail"), hash: z.string().min(1) });
-const callSchema = z.discriminatedUnion("kind", [walkCallSchema, detailCallSchema]);
+const callSchema = z.discriminatedUnion("kind", [walkCallSchema, detailCallSchema, l1AddressCallSchema]);
 
 export type AccountLogsCall = z.infer<typeof callSchema>;
 type WalkCall = z.infer<typeof walkCallSchema>;
+type DetailCall = z.infer<typeof detailCallSchema>;
 
-const callId = (call: AccountLogsCall) => (call.kind === "walk" ? `walk:${call.account_index}` : `detail:${call.hash}`);
+const callId = (call: WalkCall | DetailCall) => (call.kind === "walk" ? `walk:${call.account_index}` : `detail:${call.hash}`);
 
 // A walk's pages go out 10 to a batch, up to 1,000 entries with their details.
 const PAGES_PER_BATCH = 10;
@@ -85,7 +88,8 @@ const emptyBatch = (): Batch<AccountLogsCall> & { callsCompleted: number } => ({
 // logs/{hash}, which adds the block and batch, for each entry of DETAIL_TYPES, once a run per hash
 // (catalog/vendors/lighter/NOTES.md, Account logs). A walk that fails keeps the pages before the
 // failure; only its last page carries its call id, so its dead letter stays until a walk ends. A failed
-// detail waits as a dead letter of its own.
+// detail waits as a dead letter of its own, and so does a failed L1 address lookup, while the run still
+// walks the accounts it knows.
 export const accountLogsSource = (clock: Clock = systemClock): Source<LighterAccountLogsEnv, AccountLogsCall> => ({
   name: "lighter",
   table: "account_logs",
@@ -95,7 +99,8 @@ export const accountLogsSource = (clock: Clock = systemClock): Source<LighterAcc
     // Read inside the run, not at import, so runSource reports a bad addresses.json.
     const file = accountsFileSchema.safeParse(readJson("addresses.json"));
     if (!file.success) throw new Error(`Invalid addresses.json:\n${z.prettifyError(file.error)}`);
-    const accounts = await resolveAccounts(createLighterClient(env, clock), file.data);
+    const { accounts, lookups } = await resolveAccounts(createLighterClient(env, clock), file.data, retry.filter(isL1AddressCall));
+    if (lookups) yield lookups;
     const explorer = createExplorerClient(env, clock);
     const keyOf = (account: number) =>
       historyKey(["lighter", env.LIGHTER_EXPLORER_URL, "account_logs", account, env.START_TIME, LEDGER_TYPES]);
@@ -121,7 +126,7 @@ export const accountLogsSource = (clock: Clock = systemClock): Source<LighterAcc
       for (const hash of hashes) {
         if (asked.has(hash)) continue;
         asked.add(hash);
-        const call: AccountLogsCall = { kind: "detail", hash };
+        const call: DetailCall = { kind: "detail", hash };
         try {
           const reply = await explorer.log(hash);
           if (reply.hash !== hash) throw new Error(`Lighter's Explorer answered log ${hash} with log ${String(reply.hash)}`);
@@ -198,7 +203,7 @@ export const accountLogsSource = (clock: Clock = systemClock): Source<LighterAcc
     for (const call of walks.values()) yield* walk(call);
 
     // Retried details that no walk read again.
-    const details = uniqueBy(retry, callId).flatMap((call) => (call.kind === "detail" && !asked.has(call.hash) ? [call.hash] : []));
+    const details = uniqueBy(retry.filter((call) => call.kind === "detail"), callId).flatMap((call) => (asked.has(call.hash) ? [] : [call.hash]));
     for (const part of batches(details, DETAILS_PER_BATCH)) {
       const batch = emptyBatch();
       await readDetails(part, batch);
