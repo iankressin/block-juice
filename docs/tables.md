@@ -778,7 +778,7 @@ One row per asset. Amounts and ratios are numeric.
 | `symbol` | text | The asset's symbol. |
 | `decimals` | integer | Decimal places of the asset on Lighter. USDC has 6. |
 | `l1_decimals` | integer | Decimal places of the token on Ethereum. |
-| `l1_address` | text | The token's contract on Ethereum. |
+| `l1_address` | text | The token's contract on Ethereum, lowercased. |
 | `margin_mode` | text | `enabled` or `disabled`. |
 | `min_transfer_amount` | numeric | The smallest transfer. |
 | `min_withdrawal_amount` | numeric | The smallest withdrawal. |

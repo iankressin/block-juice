@@ -235,6 +235,21 @@ unit_tests:
       rows:
         - {id: "3:1794916800123", read_at: "2026-11-17 12:00:00.123+00", asset_id: 3, symbol: USDC, decimals: 6}
 
+  # LIT as assetDetails sent it on 2026-12-03: most assets come with a checksummed, mixed-case address.
+  - name: asset_l1_address_is_lowercase
+    description: >-
+      assetDetails sent LIT's L1 address as 0x232CE3bd40fCd6f80f3d55A522d03f25Df784Ee2. Staging lowercases
+      it, as it does every EVM address, so it joins to other tables' addresses.
+    model: stg_lighter__assets
+    given:
+      - input: source('lighter', 'assets')
+        rows:
+          - id: "2:1794916800123"
+            data: '{"read_at": 1794916800123, "asset": {"asset_id": 2, "symbol": "LIT", "decimals": 8, "l1_address": "0x232CE3bd40fCd6f80f3d55A522d03f25Df784Ee2"}}'
+    expect:
+      rows:
+        - {id: "2:1794916800123", asset_id: 2, symbol: LIT, l1_address: "0x232ce3bd40fcd6f80f3d55a522d03f25df784ee2"}
+
   # The reply of 2026-11-17 (catalog/vendors/lighter/vendor.yaml, system_config).
   - name: system_config_read_at_is_milliseconds
     description: >-

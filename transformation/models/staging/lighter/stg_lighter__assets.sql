@@ -8,7 +8,7 @@ select
     data -> 'asset' ->> 'symbol' as symbol,
     (data -> 'asset' ->> 'decimals')::integer as decimals,
     (data -> 'asset' ->> 'l1_decimals')::integer as l1_decimals,
-    data -> 'asset' ->> 'l1_address' as l1_address,
+    lower(data -> 'asset' ->> 'l1_address') as l1_address,
     data -> 'asset' ->> 'margin_mode' as margin_mode,
     (data -> 'asset' ->> 'min_transfer_amount')::numeric as min_transfer_amount,
     (data -> 'asset' ->> 'min_withdrawal_amount')::numeric as min_withdrawal_amount,

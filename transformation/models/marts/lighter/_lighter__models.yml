@@ -637,7 +637,7 @@ models:
       - name: l1_decimals
         description: Decimal places of the asset's token on Ethereum.
       - name: l1_address
-        description: The asset's token contract on Ethereum.
+        description: The asset's token contract on Ethereum, lowercased.
       - name: margin_mode
         description: Whether the asset counts as margin, `enabled` or `disabled`.
       - name: min_transfer_amount
