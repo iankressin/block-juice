@@ -67,8 +67,9 @@ models:
       - name: samples
         description: >-
           A mark candle's `sc` as Lighter sends it. Its meaning is not proven, and it changes with the
-          requested window: BTC's 2026-12-02 12:00 UTC hour gave 938,178 in windows of 1 to 100 hours
-          and 39,893 in a 500-hour window. Null on a trade candle.
+          requested window: on 2026-12-03, BTC's 2026-12-02 12:00 UTC hour gave 938,178 in windows that
+          ended before the request and 39,893 in windows that ended after it, whatever their length.
+          Null on a trade candle.
 
   - name: lighter_funding_rates
     description: >-
