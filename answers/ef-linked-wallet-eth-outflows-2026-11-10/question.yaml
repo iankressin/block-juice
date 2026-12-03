@@ -42,24 +42,38 @@ inputs:
   - name: subject_ethflow_orders
     strategy: history
     source: ethereum.cow_ethflow
-    filter: {wallets: ["0x5CBC6299faB3320E7758ac97fd4CA45E5B722059"]}
+    filter: {wallets: ["0x5CBC6299faB3320E7758ac97fd4CA45E5B722059"], ethFlow: ["0xba3cb449bd2b4adddbc894d8697f5170800eadec"], settlement: ["0x9008d19f58aabd9ed0d60971565aa8510560ab41"]}
     mart: cow_ethflow_orders
 marts: [wallet_eth_outflows, cow_ethflow_orders, wallet_transactions]
 analyses:
-  - ef_linked_wallet_eth_outflows_2026_11_10
-  - ef_linked_wallet_eth_outflows_2026_11_10_by_outflow
-  - ef_linked_wallet_eth_outflows_2026_11_10_by_class
-  - ef_linked_wallet_eth_outflows_2026_11_10_by_day
-  - ef_linked_wallet_eth_outflows_2026_11_10_reconciliation
+  - headline
+  - by_outflow
+  - by_class
+  - by_day
+  - reconciliation
 expected_columns:
-  ef_linked_wallet_eth_outflows_2026_11_10: [eth_sent_out]
-  ef_linked_wallet_eth_outflows_2026_11_10_by_outflow: [block_number, block_timestamp, tx_hash, to_address,
+  headline: [eth_sent_out]
+  by_outflow: [block_number, block_timestamp, tx_hash, to_address,
     outflow_class, venue, eth, order_uid, settlement_tx_hash, settlement_block_number, buy_symbol, buy_token,
     received_base_units]
-  ef_linked_wallet_eth_outflows_2026_11_10_by_class: [outflow_class, venue, outflows, eth]
-  ef_linked_wallet_eth_outflows_2026_11_10_by_day: [day, outflow_class, outflows, eth]
-  ef_linked_wallet_eth_outflows_2026_11_10_reconciliation: [sent_txs, outgoing_eth, fees_eth, incoming_eth]
+  by_class: [outflow_class, venue, outflows, eth]
+  by_day: [day, outflow_class, outflows, eth]
+  reconciliation: [sent_txs, outgoing_eth, fees_eth, incoming_eth]
 grain:
-  ef_linked_wallet_eth_outflows_2026_11_10_by_outflow: [tx_hash]
-  ef_linked_wallet_eth_outflows_2026_11_10_by_class: [outflow_class, venue]
-  ef_linked_wallet_eth_outflows_2026_11_10_by_day: [day, outflow_class]
+  by_outflow: [tx_hash]
+  by_class: [outflow_class, venue]
+  by_day: [day, outflow_class]
+reference:
+  analysis: by_outflow
+  key: [tx_hash, outflow_class]
+  value: eth
+  tolerance: {kind: absolute, value: 0}
+  oracle: >-
+    each top-level ETH outflow (successful transaction with value > 0) from the wallet Lookonchain
+    links to the Ethereum Foundation, 0x5CBC6299faB3320E7758ac97fd4CA45E5B722059, with its class (sold,
+    sent to an exchange, or sent out) and its value in ETH, on Ethereum blocks 26380784 to 26387956
+    (2026-11-10T00:00:00Z to 2026-11-11T00:00:00Z). From the dune oracle: Dune query 9109965
+    (https://dune.com/queries/9109965; ethereum.transactions and erc20_ethereum.evt_Transfer for the
+    wallet on 2026-11-10), with a block-pinned RPC check (.factory/rpc_check.py, .factory/uid_match.py
+    of the scope run): receipts, each CoW ETH Flow OrderPlacement matched to a GPv2Settlement Trade by
+    recomputed order UID, and eth_getBalance, eth_getCode and nonce at blocks 26380783 and 26387956.

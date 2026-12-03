@@ -14,14 +14,15 @@ uv run --project orchestration bj questions --json
 
 Each catalog entry names `answers/<slug>/question.yaml`, the marts it reads, and its SQL files.
 The manifest is the bundle's identity and owns its ordered analyses: the first query supplies the
-headline when it returns one row and one column. SQL remains under `transformation/analyses/`,
-with existing filenames and dbt selectors preserved. Reusable data transformations belong in
+headline when it returns one row and one column. SQL lives under `answers/<slug>/analyses/`,
+one file per analysis, named for the analysis, with no slug in the name. Reusable data transformations belong in
 `transformation/models/`, not in an answer directory. Runtime output belongs beside the question
 and stays out of Git; ingestion and model run logs belong in `ops.*` in the warehouse.
 
 The shipped bundles cover balances, token transfer graphs and accumulators, classified token flows,
 Polymarket markets and wallet fills, UNI swaps, contract deployments, and attributed ETH flows.
-`bj questions --check` checks that every SQL analysis has exactly one supported bundle and
+`bj questions --check` fails on an analysis its question does not name, on an `analyses/` folder
+with no `question.yaml`, and on any `.sql` file left in `transformation/analyses/`. It also
 validates each declared evaluation window with its evaluation parameters.
 
 ## Run and explain a question
@@ -55,12 +56,12 @@ window: {chain: ethereum, at: latest}
 inputs:
   - {name: eth_balances, strategy: state, mart: latest_balances}
 marts: [latest_balances]
-analyses: [my_question]
-expected_columns: {my_question: [eth]}
+analyses: [headline]
+expected_columns: {headline: [eth]}
 ```
 
 ```sql
--- transformation/analyses/my_question.sql
+-- answers/my-question/analyses/headline.sql
 select round(sum(balance) / 1e18, 6) as eth
 from {{ ref('latest_balances') }}
 where chain = 'ethereum' and asset_type = 'native'
@@ -84,20 +85,26 @@ inputs:
 
 Quote addresses in YAML. Apply the same window in SQL with `in_window('block_number', 'ethereum')`.
 `bj coverage` reads the current `START_BLOCK` and address filter, and the blocks each generation
-has verified under them. To cover an earlier start or new addresses, change `START_BLOCK` or
-`addresses.json`: the next run backfills a new generation into the same raw table and keeps the
-rows already loaded. When the settings used for earlier blocks are unknown, set a
+has verified under them. To cover an earlier start or new addresses, add a load scope
+(`scopes/<name>/` in the settings folder of a source that has opted in, with its own
+`addresses.json` and `.env.example`; set `END_BLOCK` for a dated question), or else change
+`START_BLOCK` or `addresses.json`: the next run backfills a new generation into the same raw table
+and keeps the rows already loaded. A scope runs after the standing run and has its own cursor. When the settings used for earlier blocks are unknown, set a
 `SOURCE_BACKFILL_ID` and follow the [nondestructive backfill](source-provenance.md#nondestructive-backfill).
 Rerun the pipeline until `bj coverage` shows the window verified, as
 [reuse before you build](../.claude/skills/blockjuice/workflows/history-source.md#reuse-before-you-build) says.
 
 For a transfer analysis covering every wallet, set `all_wallets: true` on the source input.
-Coverage then requires the source's `addresses.json` to omit `wallets`. For a specific wallet
+Coverage then needs a recorded load with no `wallets` filter, from a source that can load every
+wallet. Removing `wallets` from `addresses.json` counts only once a run records such a load. For a specific wallet
 or group, list the addresses under `filter.wallets`.
 
 For summaries of whatever is loaded, declare `window: {scope: loaded}` explicitly. That records
-the source inventory without asserting complete historical coverage. The Polymarket overview
-uses this mode because its current-position metrics cannot be restricted by a trade-date filter.
+the source inventory without asserting complete historical coverage. The coverage check lists each
+input's recorded loads. It fails when a filter narrowed a load, such as a `wallets` list, or when blocks were
+loaded before coverage was recorded, unless the
+input sets `allow_narrowed: true`. The Polymarket overview uses this mode because its
+current-position metrics cannot be restricted by a trade-date filter.
 
 Each `token-*` bundle now owns a typed `parameters.token` default for the Ethereum token, decimals
 and chain-specific token addresses and windows. The default is UNI on Arbitrum and Base. Put an
@@ -125,7 +132,7 @@ parameters:
   threshold: {type: integer, default: 100}
 values: {threshold: 200}
 expected_columns:
-  my_question: [{name: eth, type: numeric}]
+  headline: [{name: eth, type: numeric}]
 execution: {statement_timeout_ms: 900000, lock_timeout_ms: 10000, fetch_size: 1000}
 freshness: {max_age_hours: 24, require_model_build: true}
 ```
@@ -152,5 +159,8 @@ uv run --project orchestration dbt compile --project-dir transformation \
 ```
 
 Compare results against a small independent fixture, including empty input and late data.
-The [factory reference contract](../transformation/seeds/reference/README.md) is also usable by hand;
-its reference tests are opt-in and do not run as ordinary pipeline checks.
+A question can name the rows a correct answer must return with a `reference` key in `question.yaml` and a
+`reference.csv` beside it (`.claude/skills/blockjuice/references/question-spec.md` lists the keys).
+`bj answer <slug> --eval` compares the analysis the key names with that file and records `reference_match`.
+A warehouse built before references left dbt keeps its old `reference_*` seed tables in the dbt schema.
+They do no harm, and `drop table` removes them.

@@ -14,6 +14,10 @@ _Avoid_: connector, extractor, job
 A source that reads blocks in order through a Pipes stream instead of making calls. Each run resumes after its cursor. It makes no calls, so it has no dead letters: an error fails the run, and the next run resumes after the last batch that committed.
 _Avoid_: indexer, pipe
 
+**Load scope**:
+One set of addresses and blocks a stream source loads beside its standing ones. It sits in `scopes/<name>/` of the source's settings folder and has a cursor and coverage records of its own.
+_Avoid_: configuration, backfill
+
 **Call**:
 One request a source makes for data, described well enough to make again in a later run.
 _Avoid_: request, query
@@ -72,7 +76,7 @@ _Avoid_: DAG, workflow
 ### Answers
 
 **Answer**:
-A folder in `answers/` that holds one question, how it was counted, the result and its reports.
+A folder in `answers/` that holds one question, its `analyses/` (and optional `macros/`), how it was counted, the result and its reports.
 _Avoid_: study, question folder
 
 **Input**:
@@ -100,18 +104,22 @@ _Avoid_: validation
 
 ### Factory
 
-The factory is the set of GitHub Actions runs that turn an analysis ticket into a pipeline PR. Its design is ADR 0001; its contract is `docs/agents/factory.md`. The bare word **run** stays the source's, above.
+The factory is the set of GitHub Actions runs that turn a ticket into a PR: an analysis ticket into a pipeline, a core ticket into a change to the repo's own code. Its design is ADR 0001 and ADR 0002; its contract is `docs/agents/factory.md`. The bare word **run** stays the source's, above.
 
 **Ticket**:
-A GitHub issue that asks for an analysis, filed through the Analysis form. Its labels say which factory run comes next.
+A GitHub issue the factory works on: an analysis ticket, filed through the Analysis form, or a core ticket. Its labels say which factory run comes next.
 _Avoid_: issue (when speaking of the factory), task, job
 
+**Core ticket**:
+A ticket that asks for a change to the repo's own code, not for an analysis. Its kind label says which kind: bug, set by the Bug form, or refactor, set by the Refactor form. It carries exactly one.
+_Avoid_: dev ticket, code ticket
+
 **Scope run**:
-The factory run that reads a ticket, picks an eval window, computes the reference from an oracle and posts the scope comment. It writes nothing in the repo.
+The factory run that reads a ticket and posts the scope comment. For an analysis ticket it picks an eval window and computes the reference from an oracle. For a bug ticket it reproduces the bug as the proof. For a refactor ticket it names the existing tests that make the proof. It writes nothing in the repo.
 _Avoid_: triage run, planning run
 
 **Build run**:
-The factory run that drives the bj skill to build the pipeline a ticket asks for, verifies it against the reference on the eval window, and opens a draft PR.
+The factory run that does what a scoped ticket asks and opens a draft PR. For an analysis ticket it drives the bj skill to build the pipeline and verifies it against the reference on the eval window. For a bug ticket it fixes the bug until the proof passes. For a refactor ticket it changes the code's shape and keeps the proof passing.
 _Avoid_: implementer run, agent run
 
 **Oracle**:
@@ -119,13 +127,17 @@ Where a scope run gets the reference from. Independent of Portal when it can be:
 _Avoid_: ground truth source, baseline
 
 **Reference**:
-The rows a scope run got from the oracle for the eval window, which the build run's pipeline must reproduce within tolerance. Shipped as a seed under `transformation/seeds/reference/` with a test tagged `reference`.
+The rows a scope run got from the oracle for the eval window, which the build run's pipeline must reproduce within tolerance. Ships as `answers/<slug>/reference.csv`, named by the `reference` key in `question.yaml`; `bj answer --eval` compares it with the analysis the key names.
 _Avoid_: expected data, golden data, fixture
 
 **Eval window**:
 The day or few thousand blocks a scope run picks, small enough to load on a runner in minutes. The build run verifies on it; the full window runs on the operator's warehouse after the merge.
 _Avoid_: sample, test range
 
+**Proof**:
+What a core ticket's build run must match, as its scope run set it. For a bug ticket, the failing test the scope run writes: the build run must make it pass without changing it, so it fails on the branch's base, passes on the branch, and ships byte for byte. For a refactor ticket, the existing tests the scope run names: they pass on the branch's base and must pass on the branch. It stands where the reference stands for an analysis ticket.
+_Avoid_: repro, regression test (for the scoped test itself)
+
 **Scope comment**:
-The one comment a scope run posts: a marker, prose for the human, a `yaml` block with the oracle, window and tolerance, and a `csv` block with the reference. The build run reads the newest one by machine.
+The one comment a scope run posts: a marker, prose for the human and a `yaml` block, then a `csv` block with the reference for an analysis ticket, or a `diff` block with the proof for a bug ticket. A refactor ticket's has no second block, since its proof tests are on the base already. The build run reads the newest one by machine.
 _Avoid_: scope report, plan comment

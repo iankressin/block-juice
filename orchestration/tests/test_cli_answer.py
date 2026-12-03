@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -215,8 +216,27 @@ def test_an_analysis_dbt_does_not_know_is_bad_input(tmp_path, monkeypatch):
         return SimpleNamespace(success=True)
 
     monkeypatch.setattr(answer, "dbt", compile)
-    with pytest.raises(BadInput, match="write transformation/analyses/eth_total.sql"):
+    with pytest.raises(BadInput, match="write analyses/eth_total.sql in the answer's folder"):
         answer.compile_analyses(tmp_path, ["eth_total"], {})
+
+
+def test_question_paths_point_dbt_at_one_answer_and_restore_the_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("BJ_ANALYSES", "before")
+    monkeypatch.delenv("BJ_MACROS", raising=False)
+    with answer.question_paths(tmp_path / "transformation", tmp_path / "answers" / "eth-total"):
+        assert os.environ["BJ_ANALYSES"] == "../answers/eth-total/analyses"
+        assert os.environ["BJ_MACROS"] == "../answers/eth-total/macros"
+    assert os.environ["BJ_ANALYSES"] == "before"
+    assert "BJ_MACROS" not in os.environ
+
+
+def test_question_paths_restore_the_environment_after_a_failure(tmp_path, monkeypatch):
+    monkeypatch.delenv("BJ_ANALYSES", raising=False)
+    with pytest.raises(BadInput):
+        with answer.question_paths(tmp_path / "transformation", tmp_path / "answers" / "eth-total"):
+            raise BadInput("dbt compile failed")
+    assert "BJ_ANALYSES" not in os.environ
+    assert "BJ_MACROS" not in os.environ
 
 
 @pytest.fixture
@@ -251,6 +271,43 @@ def offline(monkeypatch):
 
     use.dbt_coverages = dbt_coverages
     return use
+
+
+def test_bj_answer_runs_dbt_inside_the_answers_own_paths(tmp_path, offline, monkeypatch):
+    monkeypatch.delenv("BJ_ANALYSES", raising=False)
+    monkeypatch.delenv("BJ_MACROS", raising=False)
+    write_question(tmp_path)
+    offline(parked=0)
+    seen = []
+
+    def compile_analyses(project, names, blocks):
+        seen.append(("compile", os.environ.get("BJ_ANALYSES"), os.environ.get("BJ_MACROS")))
+        return MANIFEST, ["analysis.t.holders"]
+
+    def run_dbt_tests(project, names, coverages, upstream=(), **kwargs):
+        seen.append(("test", os.environ.get("BJ_ANALYSES"), os.environ.get("BJ_MACROS")))
+        return Check("dbt_tests", True, "3 passed")
+
+    monkeypatch.setattr(answer, "compile_analyses", compile_analyses)
+    monkeypatch.setattr(answer, "run_dbt_tests", run_dbt_tests)
+    assert answer.run(tmp_path, "eth-total") == 0
+    paths = ("../answers/eth-total/analyses", "../answers/eth-total/macros")
+    assert seen == [("compile", *paths), ("test", *paths)]
+    assert "BJ_ANALYSES" not in os.environ
+
+
+def test_named_input_filters_reach_dbt_compile_as_the_inputs_var(tmp_path, offline, monkeypatch):
+    write_question(tmp_path, extra=f'inputs: [{{name: holders, source: ethereum.eth_balances, filter: {{wallets: ["{WALLET}"]}}}}]\n')
+    offline(parked=0)
+    seen = {}
+
+    def compile_analyses(project, names, blocks, parameters=None):
+        seen.update(parameters or {})
+        return MANIFEST, ["analysis.t.holders"]
+
+    monkeypatch.setattr(answer, "compile_analyses", compile_analyses)
+    assert answer.run(tmp_path, "eth-total") == 0
+    assert seen == {"inputs": {"holders": {"wallets": [WALLET.lower()]}}}
 
 
 def test_a_failed_check_still_writes_answer_json_and_exits_1(tmp_path, offline, capsys):
@@ -341,7 +398,8 @@ def test_coverage_passes_when_the_source_loaded_the_blocks_and_the_filter(histor
 
 def test_bj_check_refuses_the_name_of_every_check_bj_answer_runs(history):
     _, checks = history("{chain: ethereum, blocks: [100, 180]}", USDC_FLOWS)
-    assert sorted(checks) == sorted(check.ANSWER_CHECKS)
+    # reference_match runs only under --eval, for a question that has a reference.
+    assert sorted(checks) == sorted(set(check.ANSWER_CHECKS) - {"reference_match"})
 
 
 def test_a_new_answer_drops_the_checks_the_agent_added(tmp_path, history):
@@ -356,7 +414,47 @@ def test_dbt_tests_get_what_the_stream_inputs_loaded_and_state_answers_get_nothi
     write_question(tmp_path)
     monkeypatch.setattr(answer, "compile_analyses", lambda project, names, blocks: (MANIFEST, ["analysis.t.holders"]))
     answer.run(tmp_path, "eth-total")
-    assert offline.dbt_coverages == [{TRANSFERS: LOADED}, {}]
+    # LOADED records no loads, so what it proves is its cursor's blocks under the file's filter,
+    # narrowed to the token the input names.
+    assert [{name: (c["filter"], c["verified_ranges"]) for name, c in var.items()} for var in offline.dbt_coverages] == [
+        {TRANSFERS: ({"wallets": [WALLET], "tokens": [USDC.lower()]}, [[100, 180]])}, {}]
+
+
+UNI = "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+OTHER = "0x00000000000000000000000000000000000000b0"
+
+
+def recorded_load(first, last, filters):
+    return {"first": first, "last": last, "verified": True, "config": {
+        "version": 1, "source": "ethereum", "table": "erc20_transfers", "startBlock": first,
+        "datasetHash": "dataset", "filter": filters, "unrestricted": ["wallets"], "settings": {}}}
+
+
+def test_dbt_tests_get_what_the_loads_prove_for_the_inputs_own_filter(history, offline, monkeypatch):
+    # The load holds USDC for two wallets. addresses.json has since gained a token and a wallet nobody loaded.
+    read = replace(LOADED, filter={"tokens": [USDC, UNI], "wallets": [WALLET, OTHER, "0x00000000000000000000000000000000000000c0"]},
+                   evidence=(recorded_load(100, 180, {"tokens": [USDC.lower()], "wallets": [WALLET.lower(), OTHER]}),),
+                   dataset_hash="dataset", unrestricted=frozenset({"wallets"}))
+    monkeypatch.setattr(answer.coverage, "read", lambda root, name: read)
+    history("{chain: ethereum, blocks: [120, 150]}",
+            f'[{{source: {TRANSFERS}, filter: {{tokens: ["{USDC.lower()}"], wallets: ["{WALLET.lower()}"]}}}}]')
+    proven = offline.dbt_coverages[-1][TRANSFERS]
+    assert (proven["filter"], proven["verified_ranges"], proven["covered"]) == (
+        {"tokens": [USDC.lower()], "wallets": [WALLET.lower()]}, [[100, 180]], [100, 180])
+
+
+def test_inputs_that_share_a_source_give_dbt_what_the_loads_prove_for_all_of_them():
+    read = replace(LOADED, evidence=(
+        recorded_load(100, 180, {"tokens": [USDC.lower()], "wallets": [WALLET.lower(), OTHER]}),
+        recorded_load(181, 250, {"tokens": [USDC.lower()]}),
+    ), dataset_hash="dataset", unrestricted=frozenset({"wallets"}))
+    one, other = (SourceInput(TRANSFERS, {"tokens": [USDC], "wallets": [w]}) for w in (WALLET, OTHER))
+    proven = answer.coverage_var([one, other], {TRANSFERS: read})[TRANSFERS]
+    assert (proven["filter"]["wallets"], proven["verified_ranges"]) == (sorted([WALLET, OTHER]), [[100, 250]])
+    # An input that leaves wallets out reads every wallet, which only the second load holds.
+    every = SourceInput(TRANSFERS, {"tokens": [USDC]})
+    proven = answer.coverage_var([one, every], {TRANSFERS: read})[TRANSFERS]
+    assert (proven["filter"], proven["verified_ranges"]) == ({"tokens": [USDC]}, [[181, 250]])
 
 
 def test_dbt_test_runs_only_the_tests_on_the_marts_the_analyses_read(monkeypatch):
@@ -375,7 +473,6 @@ def test_dbt_test_runs_only_the_tests_on_the_marts_the_analyses_read(monkeypatch
         (
             "test", "--select",
             "1+eth_total", "+eth_total,tag:coverage", "1+eth_total_by_wallet", "+eth_total_by_wallet,tag:coverage",
-            "--exclude", "tag:reference",
         )
     ]
 
@@ -392,7 +489,6 @@ def test_upstream_tests_are_named_by_the_tests_bj_answer_must_rerun(monkeypatch)
     assert [args[:args.index("--target-path")] for args in calls] == [
         (
             "test", "--select", "1+eth_total", "+eth_total,tag:coverage", "unique_int_eth_id", "not_null_stg_eth_id",
-            "--exclude", "tag:reference",
         )
     ]
 
@@ -429,12 +525,13 @@ GRAPH = {
 
 def test_upstream_tests_are_the_data_tests_above_the_marts_with_the_marts_they_feed():
     """The marts' own tests run through 1+, coverage tests through their tag, unit tests check code that the
-    marts' build already ran, and reference tests stay out."""
+    marts' build already ran. A `reference` tag means nothing: a test with it counts as any other."""
     assert answer.upstream_tests(GRAPH, ["analysis.t.overview"]) == {
         "test.t.unique_int_fills_id": ["model.t.trades"],
         "test.t.unique_stg_fills_id": ["model.t.trades", "model.t.wallets"],
         "test.t.not_null_stg_markets_id": ["model.t.trades"],
         "test.t.not_null_fills_source": ["model.t.trades", "model.t.wallets"],
+        "test.t.ticket": ["model.t.wallets"],
     }
 
 
@@ -522,12 +619,13 @@ def test_coverage_reaches_dbt_test_as_a_var_only_when_there_is_some(monkeypatch)
         return SimpleNamespace(exception=None, result=SimpleNamespace(results=[]))
 
     monkeypatch.setattr(answer, "dbt", dbt)
-    answer.run_dbt_tests(Path("transformation"), ["usdc_flows"], {TRANSFERS: LOADED})
+    proven = {TRANSFERS: {"filter": {"tokens": [USDC]}, "verified_ranges": [[100, 180]], "covered": [100, 180]}}
+    answer.run_dbt_tests(Path("transformation"), ["usdc_flows"], proven)
     answer.run_dbt_tests(Path("transformation"), ["eth_total"], {})
     flows, eth = calls
-    assert flows[: flows.index("--vars")] == ("test", "--select", "1+usdc_flows", "+usdc_flows,tag:coverage", "--exclude", "tag:reference")
-    assert json.loads(flows[flows.index("--vars") + 1]) == {"coverage": {TRANSFERS: LOADED.to_json()}}
-    assert eth[:eth.index("--target-path")] == ("test", "--select", "1+eth_total", "+eth_total,tag:coverage", "--exclude", "tag:reference")
+    assert flows[: flows.index("--vars")] == ("test", "--select", "1+usdc_flows", "+usdc_flows,tag:coverage")
+    assert json.loads(flows[flows.index("--vars") + 1]) == {"coverage": proven}
+    assert eth[:eth.index("--target-path")] == ("test", "--select", "1+eth_total", "+eth_total,tag:coverage")
 
 
 def test_coverage_fails_naming_the_blocks_past_the_cursor(history, capsys):
@@ -566,6 +664,110 @@ def test_coverage_passes_with_a_block_range_for_each_chain(history):
     code, checks = history("{blocks: {base: [5, 9], ethereum: [100, 180]}}", USDC_FLOWS)
     assert code == 0
     assert checks["coverage"] == ("passed", "ethereum.erc20_transfers (loaded 100-180) covers blocks 100-180 and the filter")
+
+
+def recorded(first, last, filters, unrestricted=("wallets",)):
+    return {"first": first, "last": last, "verified": True, "config": {
+        "version": 1, "source": "ethereum", "table": "erc20_transfers", "startBlock": first,
+        "datasetHash": "dataset", "filter": filters, "unrestricted": list(unrestricted), "settings": {}}}
+
+
+WHOLE = recorded(100, 180, {"tokens": [USDC.lower()]})
+NARROWED = recorded(100, 180, {"tokens": [USDC.lower()], "wallets": [WALLET.lower()]})
+
+
+def loaded_scope(evidence, **input_fields):
+    inputs = [SourceInput(TRANSFERS, {}, **input_fields)]
+    return answer.loaded_check(inputs, {TRANSFERS: replace(LOADED, evidence=evidence)})
+
+
+def test_a_loaded_answer_passes_and_says_what_was_loaded():
+    check = loaded_scope((WHOLE,))
+    assert (check.name, check.passed) == ("coverage", True)
+    assert check.detail == (
+        "ethereum.erc20_transfers: loaded rows only; 1 recorded load: tokens (1) from block 100, blocks 100-180"
+    )
+
+
+def test_a_loaded_answer_fails_when_any_recorded_load_is_narrowed():
+    check = loaded_scope((WHOLE, NARROWED))
+    assert not check.passed
+    assert "tokens (1), wallets (1) from block 100, blocks 100-180" in check.detail
+    assert check.detail.endswith(
+        "narrowed by wallets; set allow_narrowed: true on the input when the question is about whatever is loaded"
+    )
+
+
+def test_an_input_may_accept_a_narrowed_load():
+    check = loaded_scope((NARROWED,), allow_narrowed=True)
+    assert check.passed
+    assert check.detail.endswith("narrowed by wallets, which the input allows")
+
+
+def legacy(first, last, start, filters, unrestricted=("wallets",)):
+    record = recorded(first, last, filters, unrestricted)
+    record["config"]["startBlock"] = start
+    return record
+
+
+UNRECORDED = "blocks 100-5000 were loaded before coverage was recorded"
+
+
+def test_a_loaded_answer_fails_on_blocks_loaded_before_coverage_was_recorded():
+    check = loaded_scope((legacy(5001, 6000, 100, {"tokens": [USDC.lower()]}),))
+    assert not check.passed
+    assert check.detail.endswith(
+        f"; {UNRECORDED}, so their filter is unknown; "
+        "backfill the source with a new SOURCE_BACKFILL_ID, or set allow_narrowed: true on the input"
+    )
+
+
+def test_an_input_may_accept_blocks_loaded_before_coverage_was_recorded():
+    check = loaded_scope((legacy(5001, 6000, 100, {"tokens": [USDC.lower()]}),), allow_narrowed=True)
+    assert check.passed
+    assert check.detail.endswith(f"; {UNRECORDED}, which the input allows")
+
+
+def test_a_narrowed_load_with_unrecorded_blocks_gets_both_clauses():
+    record = legacy(5001, 6000, 100, {"tokens": [USDC.lower()], "wallets": [WALLET.lower()]})
+    check = loaded_scope((record,))
+    assert not check.passed
+    assert check.detail.endswith(
+        "; narrowed by wallets; set allow_narrowed: true on the input when the question is about whatever is loaded"
+        f"; {UNRECORDED}, so their filter is unknown; "
+        "backfill the source with a new SOURCE_BACKFILL_ID, or set allow_narrowed: true on the input"
+    )
+    assert loaded_scope((record,), allow_narrowed=True).detail.endswith(
+        f"; narrowed by wallets, which the input allows; {UNRECORDED}, which the input allows"
+    )
+
+
+def test_a_loaded_answer_marks_an_unverified_record():
+    check = loaded_scope(({**WHOLE, "verified": False},))
+    assert "tokens (1) from block 100, blocks 100-180 (unverified)" in check.detail
+
+
+def test_a_loaded_answer_fails_when_nothing_is_recorded():
+    check = loaded_scope(())
+    assert not check.passed
+    assert check.detail == (
+        "ethereum.erc20_transfers: loaded rows only; no recorded load, so its filter is unknown; "
+        "backfill the source with a new SOURCE_BACKFILL_ID, or set allow_narrowed: true on the input"
+    )
+    allowed = loaded_scope((), allow_narrowed=True)
+    assert allowed.passed
+    assert allowed.detail == (
+        "ethereum.erc20_transfers: loaded rows only; no recorded load, so its filter is unknown, "
+        "which the input allows"
+    )
+    assert not answer.loaded_check([SourceInput(TRANSFERS, {})], {TRANSFERS: LOADED}).passed
+
+
+def test_a_loaded_answer_runs_the_loaded_check(history):
+    code, checks = history("{scope: loaded}", f"[{{source: {TRANSFERS}}}]")
+    assert code == 1 and checks["coverage"][0] == "failed" and "no recorded load" in checks["coverage"][1]
+    code, checks = history("{scope: loaded}", f"[{{source: {TRANSFERS}, allow_narrowed: true}}]")
+    assert code == 0 and checks["coverage"][0] == "passed"
 
 
 @pytest.mark.parametrize("window", ["{chain: base, blocks: [100, 180]}", "{blocks: {base: [100, 180]}}"])
@@ -643,9 +845,29 @@ def test_eval_answer_and_factory_check_leave_the_full_answer_unchanged(tmp_path,
     assert json.loads(evaluation.read_text())["eval"] is True
     monkeypatch.setattr("pipeline.cli.REPO_ROOT", tmp_path)
     # The workflow's shell steps and legacy CLI branch are covered in test_factory_eval_compatibility.
-    assert main(["check", "eth-total", "--eval", "reference_match", "passed", "matches oracle"]) == 0
-    assert json.loads(evaluation.read_text())["checks"][-1]["name"] == "reference_match"
+    assert main(["check", "eth-total", "--eval", "cross_check", "passed", "matches oracle"]) == 0
+    assert json.loads(evaluation.read_text())["checks"][-1]["name"] == "cross_check"
     assert (folder / "answer.json").read_bytes() == before
+
+
+def test_an_eval_run_checks_the_reference_and_a_full_run_does_not(tmp_path, offline, monkeypatch):
+    folder = write_question(tmp_path, extra=EVAL_SLICE
+        + "reference: {analysis: headline, key: [wallet], value: total, tolerance: {kind: absolute, value: 0}}\n")
+    (folder / "reference.csv").write_text("wallet,total\n")
+    offline(parked=0)
+    seen = []
+
+    def reference_check(folder, results, reference):
+        seen.append((folder, reference.analysis))
+        return Check("reference_match", True, "0 mismatches over tolerance")
+
+    monkeypatch.setattr(answer, "reference_check", reference_check)
+    assert answer.run(tmp_path, "eth-total") == 0
+    assert seen == []
+    assert answer.run(tmp_path, "eth-total", "eval_window") == 0
+    assert seen == [(folder, "headline")]
+    checks = json.loads((folder / "eval" / "answer.json").read_text())["checks"]
+    assert checks[-1] == {"name": "reference_match", "status": "passed", "detail": "0 mismatches over tolerance"}
 
 
 def test_an_eval_run_compiles_checks_coverage_and_records_the_eval_window(tmp_path, history):
