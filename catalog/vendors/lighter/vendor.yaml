@@ -187,7 +187,7 @@ endpoints:
       h: {type: number}
       l: {type: number}
       c: {type: number}
-      sc: {type: integer, note: how many mark-price samples the bucket holds}
+      sc: {type: integer, note: "Meaning not proven. It changes with the requested window: BTC's 2026-12-02 12:00 UTC hour gave 938,178 in windows of 1 to 100 hours and 39,893 in a 500-hour window, read on 2026-12-03."}
     id: market_id, resolution and t.
     source: The markPriceCandles page, and replies on 2026-11-17.
   fundings:

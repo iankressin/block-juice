@@ -1,7 +1,8 @@
 -- One Lighter candle, trade or mark price, as the lighter-candles source loaded it. open_time is the
 -- bucket start, from t in milliseconds. Prices are USDC per base unit. v, V and i are cast as loaded:
 -- Lighter leaves a zero field out, so they can be null, and lighter_candles reads a missing one on a
--- trade candle as 0. samples counts the mark-price samples in the bucket. Meanings are in
+-- trade candle as 0. samples is a mark candle's sc as Lighter sends it. Its meaning is not proven,
+-- and the same bucket gives another sc when the request asks for another window. Meanings are in
 -- catalog/vendors/lighter/NOTES.md.
 select
     id,

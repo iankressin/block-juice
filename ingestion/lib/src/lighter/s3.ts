@@ -38,10 +38,15 @@ const FILE_NAMES = { trades: "trades.parquet", open_interest_hourly: "oi.parquet
 
 export type DayFile = { dataset: LighterDataset; date: string; key: string; etag: string; size: number };
 
-/** What a retry needs to read one day again. */
-export type DayCall = { date: string; etag: string };
+/**
+ * What a retry needs to read one day again. `filter` names the row filter the day failed under, a short
+ * hash of `loadDays`' `keyParts`. A call made without `keyParts`, or before calls named their filter, has none.
+ */
+export type DayCall = { date: string; etag: string; filter?: string };
 
-export const dayCallSchema: z.ZodType<DayCall> = z.object({ date: z.string(), etag: z.string() });
+export const dayCallSchema: z.ZodType<DayCall> = z.object({ date: z.string(), etag: z.string(), filter: z.string().optional() });
+
+const dayCallId = (dataset: LighterDataset, call: DayCall) => `${dataset}:${call.date}${call.filter ? `@${call.filter}` : ""}`;
 
 /** The longest one listing page may take, body included. */
 export const S3_LIST_TIMEOUT_MS = 60_000;
@@ -199,11 +204,12 @@ function dayManifest(key: string, saved: unknown) {
 async function* dayBatches(
   env: LighterS3Env,
   file: DayFile,
+  call: DayCall,
   manifest: ReturnType<typeof dayManifest>,
   rowId: (row: Record<string, unknown>) => string,
   read: ReadDayOptions,
 ): AsyncGenerator<Batch<DayCall>> {
-  const id = `${file.dataset}:${file.date}`;
+  const id = dayCallId(file.dataset, call);
   let end: Pick<Batch<DayCall>, "failed" | "succeededCallIds">;
   try {
     let n = 0;
@@ -214,22 +220,26 @@ async function* dayBatches(
     }
     end = { failed: [], succeededCallIds: [id] };
   } catch (error) {
-    end = { failed: [{ id, call: { date: file.date, etag: file.etag }, error: describeError(error) }] };
+    end = { failed: [{ id, call, error: describeError(error) }] };
   }
   yield { records: [], ...end, callsCompleted: 1, checkpoints: [manifest.record(file)] };
 }
 
 /**
- * Loads the day files of `dataset` as a call source's batches. Each day is one call, id `<dataset>:<date>`.
+ * Loads the day files of `dataset` as a call source's batches. Each day is one call, id `<dataset>:<date>`, or
+ * `<dataset>:<date>@<filter>` when `keyParts` names a row filter. `<filter>` is a short hash of `keyParts`.
  *
  * - The last day is `END_DATE`, or yesterday in UTC when it is unset: Lighter writes a day's file about
  *   07:03 UTC the next day.
  * - A manifest of day ETags, saved as a checkpoint, keeps the days the source has tried. Its key names
  *   the bucket, the dataset and `keyParts`, so a source that filters rows passes its filter there. A day
  *   from `START_DATE` to the last day is pending when the manifest lacks its ETag.
+ * - A failed day stays owed to the filter it failed under. A run retries only its own filter's dead letters
+ *   and those that name no filter, which come from before calls named one. It leaves the rest untouched, so
+ *   they gain no attempts and never park, until their filter is current again.
  * - A run lists the bucket once, over the pending days and the retried dates. A retried date reads its
  *   current file from that listing, and fails again when the file has gone. A failed listing fails the run.
- * - Days load oldest first, one at a time. A chunk's records carry the call id `<dataset>:<date>#<n>`, so
+ * - Days load oldest first, one at a time. A chunk's records carry the day's call id and `#<n>`, so
  *   no chunk clears the day's dead letter. A closing batch with no records clears it, or holds the failure.
  *   A day that fails halfway keeps the chunks it wrote, and its retry rewrites them by row id.
  * - The closing batch records the day in the manifest, whether it loaded or failed, so a failed day's
@@ -245,7 +255,8 @@ export async function* loadDays(
 ): AsyncGenerator<Batch<DayCall>> {
   const { dataset, keyParts = [], rowId, clock = systemClock, ...read } = options;
   const last = env.END_DATE ?? new Date(clock.now() - DAY_MS).toISOString().slice(0, 10);
-  const retried = new Map(retry.map((call) => [call.date, call]));
+  const filter = keyParts.length ? historyKey(keyParts).slice(0, 12) : undefined;
+  const retried = new Map(retry.filter((call) => !call.filter || call.filter === filter).map((call) => [call.date, call]));
   const retriedDates = [...retried.keys()];
   const from = retriedDates.reduce((min, date) => (date < min ? date : min), env.START_DATE);
   const to = retriedDates.reduce((max, date) => (date > max ? date : max), last);
@@ -257,10 +268,14 @@ export async function* loadDays(
   for (const [date, call] of retried) {
     if (listedDates.has(date)) continue;
     const error = `Lighter S3 has no ${dataset} file for ${date}`;
-    yield { records: [], failed: [{ id: `${dataset}:${date}`, call, error }], callsCompleted: 1 };
+    yield { records: [], failed: [{ id: dayCallId(dataset, call), call, error }], callsCompleted: 1 };
   }
   const days = listed.filter(
     (day) => retried.has(day.date) || (day.date >= env.START_DATE && day.date <= last && !manifest.holds(day)),
   );
-  for (const day of days) yield* dayBatches(env, day, manifest, rowId, { ...read, clock });
+  for (const day of days) {
+    // A retried day keeps its dead letter's filter, or lack of one, so its call id stays the dead letter's.
+    const call = { ...(retried.get(day.date) ?? (filter ? { filter } : {})), date: day.date, etag: day.etag };
+    yield* dayBatches(env, day, call, manifest, rowId, { ...read, clock });
+  }
 }

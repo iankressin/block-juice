@@ -46,8 +46,8 @@ async function dayFile(t: TestContext, date: string, trades: Trade[]): Promise<B
   );
 }
 
-// ETH is public 0. In S3, slot 51 held RESOLV (public 51) before 2026-08-20 and PRL (public 4097) on
-// 2026-11-16 (NOTES.md, Market identity).
+// ETH is public 0. In S3, slot 51 counts as RESOLV (public 51) before 2026-08-20, by inference, and held
+// PRL (public 4097) on 2026-11-16 (NOTES.md, Market identity).
 const MARKETS = [
   { market_id: 0, symbol: "ETH", market_type: "perp", size_decimals: 4, price_decimals: 2 },
   { market_id: 51, symbol: "RESOLV", market_type: "perp", size_decimals: 0, price_decimals: 6 },
@@ -176,7 +176,11 @@ test("loads the listed accounts' trades from each day file, keyed by trade id", 
 
   const records = recordsOf(batches);
   assert.deepEqual(records.map((r) => r.id), ["40627877458", "40627877460"]);
-  assert.deepEqual(records.map((r) => r.callId), ["trades:2026-11-15#0", "trades:2026-11-16#0"]);
+  // The call id names the filter, so a day that fails stays owed to it.
+  assert.deepEqual(records.map((r) => r.callId.replace(/@[0-9a-f]{12}#/, "@<filter>#")), [
+    "trades:2026-11-15@<filter>#0",
+    "trades:2026-11-16@<filter>#0",
+  ]);
   // As Lighter sent it: 64-bit integers as strings, no unit conversion.
   assert.deepEqual(records[0]!.data, {
     id: "40627877458",

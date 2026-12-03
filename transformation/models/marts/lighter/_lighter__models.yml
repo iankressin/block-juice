@@ -65,7 +65,10 @@ models:
       - name: last_trade_id
         description: The last trade id in the bucket. Null on a mark candle.
       - name: samples
-        description: How many mark-price samples the bucket holds. Null on a trade candle.
+        description: >-
+          A mark candle's `sc` as Lighter sends it. Its meaning is not proven, and it changes with the
+          requested window: BTC's 2026-12-02 12:00 UTC hour gave 938,178 in windows of 1 to 100 hours
+          and 39,893 in a 500-hour window. Null on a trade candle.
 
   - name: lighter_funding_rates
     description: >-
@@ -198,7 +201,8 @@ models:
       - name: market_id
         description: >-
           The public market id the API uses: the file's `public_market_index`, or its slot before
-          2026-08-20, when the file has no public id. Join on this, never on `slot_market_id`.
+          2026-08-20, when the file has no public id. That the slot was the public id then is inferred,
+          not proven. Join on this, never on `slot_market_id`.
         data_tests: [not_null]
       - name: slot_market_id
         description: The file's `market_id`, a slot that Lighter reuses for later markets.

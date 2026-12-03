@@ -23,23 +23,47 @@ const rowId = (row: Record<string, unknown>) => `${row.day}:${row.n}`;
 
 type Saved = Record<string, unknown>;
 
+type RunOptions = {
+  start?: string;
+  end?: string | null;
+  retry?: DayCall[];
+  saved?: Saved;
+  clock?: Clock;
+  keyParts?: unknown[];
+  where?: string;
+  rowsPerChunk?: number;
+};
+
 async function run(
   bucket: FakeBucket,
-  { start = "2026-11-14", end = "2026-11-16", retry = [], saved = {}, clock = clockAt("2026-11-17T08:00:00Z"), where, rowsPerChunk }: {
-    start?: string;
-    end?: string | null;
-    retry?: DayCall[];
-    saved?: Saved;
-    clock?: Clock;
-    where?: string;
-    rowsPerChunk?: number;
-  } = {},
+  { start = "2026-11-14", end = "2026-11-16", retry = [], saved = {}, clock = clockAt("2026-11-17T08:00:00Z"), keyParts, where, rowsPerChunk }: RunOptions = {},
 ): Promise<Batch<DayCall>[]> {
   const env = lighterDaysEnv.parse({ ...bucket.env, START_DATE: start, ...(end ? { END_DATE: end } : {}) });
   const context = { getCheckpoint: async (key: string) => saved[key] };
   const batches: Batch<DayCall>[] = [];
-  for await (const batch of loadDays(env, retry, context, { dataset: DATASET, rowId, clock, where, rowsPerChunk })) batches.push(batch);
+  for await (const batch of loadDays(env, retry, context, { dataset: DATASET, keyParts, rowId, clock, where, rowsPerChunk })) batches.push(batch);
   return batches;
+}
+
+/**
+ * The checkpoints and dead letters a warehouse keeps between runs. As in the warehouse, a record's call id
+ * or a succeeded call id clears the dead letter with that id, and a failure adds one or counts one more attempt.
+ */
+function warehouse() {
+  const saved: Saved = {};
+  const letters = new Map<string, { call: DayCall; attempts: number }>();
+  return {
+    letters,
+    async run(bucket: FakeBucket, options: Omit<RunOptions, "saved" | "retry">): Promise<Batch<DayCall>[]> {
+      const batches = await run(bucket, { ...options, saved, retry: [...letters.values()].map((letter) => letter.call) });
+      for (const batch of batches) {
+        for (const id of [...batch.records.map((r) => r.callId), ...(batch.succeededCallIds ?? [])]) letters.delete(id);
+        for (const { id, call } of batch.failed) letters.set(id, { call, attempts: (letters.get(id)?.attempts ?? 0) + 1 });
+        for (const checkpoint of batch.checkpoints ?? []) saved[checkpoint.key] = checkpoint.value;
+      }
+      return batches;
+    },
+  };
 }
 
 const KEY = (bucket: FakeBucket) => historyKey(["lighter", bucket.env.LIGHTER_S3_URL, PREFIX, DATASET]);
@@ -147,6 +171,37 @@ test("a dead-lettered day that the manifest lists as loaded is read again on the
   assert.deepEqual(second.at(-1)!.succeededCallIds, ["trades:2026-11-15"]);
   // The retried day's checkpoint keeps the other days.
   assert.deepEqual(checkpointOf(second).value, { files: etags("2026-11-14", "2026-11-15", "2026-11-16") });
+});
+
+test("a day that fails under one filter stays owed to that filter while another loads", async (t) => {
+  const bucket = await bucketOf(t, ["2026-11-16"]);
+  const state = warehouse();
+  // Two filters on the same file: A keeps row 0 and B keeps row 1.
+  const A = { start: "2026-11-16", keyParts: ["A"], where: "n = 0" };
+  const B = { start: "2026-11-16", keyParts: ["B"], where: "n = 1" };
+  const ids = (batches: Batch<DayCall>[]) => batches.flatMap((b) => b.records.map((r) => r.id));
+
+  bucket.broken.add("2026-11-16");
+  assert.deepEqual(ids(await state.run(bucket, A)), []);
+  const owedToA = structuredClone(state.letters);
+  assert.equal(owedToA.size, 1);
+
+  bucket.broken.clear();
+  assert.deepEqual(ids(await state.run(bucket, B)), ["2026-11-16:1"]);
+  // B's run neither clears A's dead letter nor counts an attempt against it.
+  assert.deepEqual(state.letters, owedToA);
+
+  assert.deepEqual(ids(await state.run(bucket, A)), ["2026-11-16:0"]);
+  assert.equal(state.letters.size, 0);
+});
+
+test("a dead letter that names no filter is retried under the current filter, and clears by its own id", async (t) => {
+  const bucket = await bucketOf(t, ["2026-11-16"]);
+  const saved = { [historyKey(["lighter", bucket.env.LIGHTER_S3_URL, PREFIX, DATASET, "A"])]: { files: etags("2026-11-16") } };
+  const retry = [{ date: "2026-11-16", etag: "etag-2026-11-16" }];
+  const batches = await run(bucket, { start: "2026-11-16", keyParts: ["A"], saved, retry });
+  assert.deepEqual(bucket.downloads, ["2026-11-16"]);
+  assert.deepEqual(batches.at(-1)!.succeededCallIds, ["trades:2026-11-16"]);
 });
 
 test("a retried call for a pending date is made once", async (t) => {

@@ -455,7 +455,7 @@ The `lighter` pipeline builds it from the call source `lighter-candles`, which r
 | `base_volume` | numeric | Volume in base units. Null on a mark candle. A trade candle with no trades is 0. |
 | `quote_volume` | numeric | Volume in USDC. Null on a mark candle. |
 | `last_trade_id` | bigint | The last trade id in the bucket. Null on a mark candle. |
-| `samples` | bigint | How many mark-price samples the bucket holds. Null on a trade candle. |
+| `samples` | bigint | A mark candle's `sc` as Lighter sends it. Its meaning is not proven, and the same bucket gives another value when the request asks for another window. Null on a trade candle. |
 
 ## Lighter funding rates
 
@@ -524,7 +524,7 @@ The `lighter` pipeline builds it from the call source `lighter-trades`, which re
 | `block_number` | bigint | The L2 block that holds the trade. |
 | `tx_hash` | text | The transaction that made the trade. |
 | `trade_type` | text | `trade`, `liquidation`, `deleverage` or `market-settlement`. |
-| `market_id` | integer | The market's public id in Lighter's API. Join on this. |
+| `market_id` | integer | The market's public id in Lighter's API. Before 2026-08-20 the file has no public id, so this is the slot, taken as the public id by inference. Join on this. |
 | `slot_market_id` | integer | The file's own market id, a slot Lighter reuses for later markets. Never join on it. |
 | `symbol` | text | The market's name, such as `ETH`. Null for a binary option. |
 | `market_type` | text | `perp` or `spot`. Null for a binary option. |
@@ -560,7 +560,7 @@ The `lighter` pipeline builds it from `lighter_trades`' source. Two tests check 
 | `id` | text | `<trade_id>:<role>`. Unique. |
 | `trade_id` | bigint | Lighter's trade id. |
 | `trade_time` | timestamptz | The block time of the trade. |
-| `market_id` | integer | The market's public id in Lighter's API. Join on this. |
+| `market_id` | integer | The market's public id in Lighter's API. Before 2026-08-20 the file has no public id, so this is the slot, taken as the public id by inference. Join on this. |
 | `symbol` | text | The market's name. Null for a binary option. |
 | `account_index` | bigint | The account that made this side of the trade. |
 | `role` | text | `maker` or `taker`. |
