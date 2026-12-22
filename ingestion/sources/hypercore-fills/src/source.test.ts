@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -89,6 +89,28 @@ test("the stream starts at START_BLOCK and stops at END_BLOCK", async (t) => {
 const user = "0x6978e7917dffd1f1815c858ca1528e51a3af1cb5";
 const checksummed = "0x6978E7917dffD1f1815c858ca1528E51a3AF1CB5";
 const coins = ["HYPE", "@107", "xyz:TSLA"];
+
+test("a coin-only scope reads every user and keeps the coin's case without changing the standing request", async (t) => {
+  await addressesHold(t, { users: [user], coins: ["HYPE"] });
+  await mkdir("scopes/one-market", { recursive: true });
+  await writeFile("scopes/one-market/addresses.json", JSON.stringify({ coins: ["io:ANTH"] }));
+  process.env.SOURCE_SCOPE = "one-market";
+  t.after(() => { delete process.env.SOURCE_SCOPE; });
+  const blocks = [block(1, [taker, maker])];
+  const scoped = await run(t, blocks, { START_BLOCK: 1 });
+  assert.deepEqual(scoped.requests[0]?.query.fills, [{ coin: ["io:ANTH"] }]);
+  assert.equal(scoped.read.length, 2);
+  delete process.env.SOURCE_SCOPE;
+  const standing = await run(t, blocks, { START_BLOCK: 1 });
+  assert.deepEqual(standing.requests[0]?.query.fills, [{ user: [user], coin: ["HYPE"] }]);
+});
+
+test("a missing scope cannot fall back to the standing users", async (t) => {
+  await addressesHold(t, { users: [user] });
+  process.env.SOURCE_SCOPE = "missing";
+  t.after(() => { delete process.env.SOURCE_SCOPE; });
+  await assert.rejects(run(t, [block(1, [taker])], { START_BLOCK: 1 }), /scopes\/missing\/addresses.json/);
+});
 
 for (const [holds, addresses, request] of [
   ["users and coins", { users: [checksummed], coins }, { user: [user], coin: coins }],

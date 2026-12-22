@@ -47,6 +47,14 @@ The analyses below are in each answer's `analyses/` folder.
   - Reads `dex_trades`; `volume` and `by_pool` also read `tokens` for UNI's decimals. Window through `in_window()`.
   - Reference: `reference.csv`, checked against `by_pool`.
 
+### HyperCore
+
+- `weekend-brent` asks what share of `xyz:BRENTOIL` size traded in three minutes on December 18–20, 2026 and how that share changes without the busiest takers.
+  - `headline` gives the percentage. `minute` and `reconciliation` count both sides as one trade. `accounts` and `peaks` show taker ranks, orders and matches without addresses.
+  - `sensitivity` compares fixed and reranked peaks across cutoffs, bucket widths and measures. `five_minute` compares the same UTC clock across weekends, with and without each weekend's top five takers.
+  - `report_windows` skips the minute each public report appeared and compares the next six five-minute bars with the preceding half hour. It leaves the change blank if any preceding bar has no trades.
+  - Reads `hypercore_fills` over [seven separate ranges](../ingestion/sources/hypercore-fills/README.md#weekend-brent). The evaluation checks `minute` against the exchange volume in the final minute alone. Use the full run for weekend shares.
+
 ### Polymarket
 
 - `polymarket-overview`: what the loaded Polymarket maker trades and market positions show.

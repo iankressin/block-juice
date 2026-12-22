@@ -23,6 +23,13 @@ CHAIN = re.compile(r"^[a-z][a-z0-9_]*$")
 
 # The question's own span, or the slice of it that bj answer --eval runs: a factory build's eval window.
 WindowKey = Literal["window", "eval_window"]
+BlockRange = tuple[int, int]
+ChainBlocks = BlockRange | tuple[BlockRange, ...]
+
+
+def block_ranges(blocks: ChainBlocks) -> tuple[BlockRange, ...]:
+    """Iterate over a chain's ranges without changing the variables of single-range analyses."""
+    return blocks if isinstance(blocks[0], tuple) else (blocks,)
 
 
 @dataclass(frozen=True)
@@ -55,7 +62,7 @@ class Question:
     marts: tuple[str, ...]
     analyses: tuple[str, ...]
     # The blocks of that window, by chain.
-    blocks: dict[str, tuple[int, int]] = field(default_factory=dict)
+    blocks: dict[str, ChainBlocks] = field(default_factory=dict)
     sources: tuple[SourceInput, ...] = ()
     window_key: WindowKey = "window"
     parameters: dict[str, Any] = field(default_factory=dict)
@@ -86,23 +93,30 @@ def _block_range(value: Any) -> bool:
     )
 
 
-def _window_blocks(window: dict[str, Any], label: str, key: WindowKey) -> dict[str, tuple[int, int]]:
-    """<key>.blocks by chain: [from, to] on <key>.chain, or a map of each chain to its [from, to]."""
+def _chain_blocks(value: Any, label: str) -> ChainBlocks:
+    """Keep separate ranges separate. A gap between two weekends needs no weekday data."""
+    if _block_range(value):
+        return tuple(value)
+    if isinstance(value, list) and value and all(_block_range(pair) for pair in value):
+        if all(left[1] < right[0] for left, right in zip(value, value[1:])):
+            return tuple(tuple(pair) for pair in value)
+    raise BadInput(f"{label} must be [from, to] with 0 <= from <= to, ordered non-overlapping ranges,"
+                   " or a map from chain to those blocks")
+
+
+def _window_blocks(window: dict[str, Any], label: str, key: WindowKey) -> dict[str, ChainBlocks]:
+    """One range or a list of ranges on <key>.chain, or a map by chain."""
     if "blocks" not in window:
         return {}
     blocks = window["blocks"]
-    if isinstance(blocks, dict) and blocks and all(CHAIN.match(str(c)) and _block_range(r) for c, r in blocks.items()):
-        return {chain: tuple(span) for chain, span in blocks.items()}
-    if not _block_range(blocks):
-        raise BadInput(
-            f"{label}: '{key}.blocks' must be [from, to], two block numbers with from <= to,"
-            " or map each chain to its [from, to]"
-        )
+    if isinstance(blocks, dict) and blocks and all(isinstance(c, str) and CHAIN.fullmatch(c) for c in blocks):
+        return {chain: _chain_blocks(span, f"{label} ({chain}): '{key}.blocks'") for chain, span in blocks.items()}
+    spans = _chain_blocks(blocks, f"{label}: '{key}.blocks'")
     if "chain" not in window:
         raise BadInput(f"{label}: '{key}.blocks' as [from, to] needs '{key}.chain'; for several chains, map each to its [from, to]")
     if not isinstance(window["chain"], str) or not CHAIN.match(window["chain"]):
         raise BadInput(f"{label}: '{key}.chain' must be a chain name, such as ethereum")
-    return {window["chain"]: tuple(blocks)}
+    return {window["chain"]: spans}
 
 
 def _filter(value: Any) -> bool:

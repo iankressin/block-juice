@@ -94,6 +94,13 @@ and keeps the rows already loaded. A scope runs after the standing run and has i
 Rerun the pipeline until `bj coverage` shows the window verified, as
 [reuse before you build](../.claude/skills/blockjuice/workflows/history-source.md#reuse-before-you-build) says.
 
+For separate periods on one chain, set `blocks` to an ordered list of inclusive pairs,
+such as `[[100, 119], [180, 199]]`. This also works under a chain key. The pairs cannot
+overlap. `bj answer` checks each pair against the same input filter and makes no claim
+about intervening blocks. Use `in_window` in SQL to read the same union of ranges.
+`window_start` and `window_end` take a single pair. The [weekend Brent question](../answers/weekend-brent/question.yaml)
+uses seven ranges for its full answer and a single pair for its evaluation.
+
 For a transfer analysis covering every wallet, set `all_wallets: true` on the source input.
 Coverage then needs a recorded load with no `wallets` filter, from a source that can load every
 wallet. Removing `wallets` from `addresses.json` counts only once a run records such a load. For a specific wallet

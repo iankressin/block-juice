@@ -9,6 +9,8 @@ import pytest
 
 from pipeline.cli import BadInput, coverage, main
 from pipeline.cli.coverage import Coverage, ScopeCoverage, stream_sources
+from pipeline.analysis.specification import block_ranges
+from pipeline.source_config import source_env_values
 from pipeline.sources import SOURCES_FILE, read_sources
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -357,6 +359,35 @@ def fills_evidence(first, last, coins):
     return item
 
 
+def test_each_weekend_needs_full_coin_coverage_without_a_user_filter():
+    from pipeline.cli.answer import coverage_check
+    from pipeline.cli.question import SourceInput
+
+    coin = "io:ANTH"
+    tape = SourceInput("hypercore.fills", {"coins": [coin]})
+    intervals = {"hypercore": ((100, 120), (180, 200))}
+    first = fills_evidence(100, 120, [coin])
+    last = fills_evidence(180, 200, [coin])
+    for item in (first, last):
+        del item["config"]["filter"]["users"]
+
+    def check(*records):
+        loaded = Coverage("hypercore", "fills", "raw.hypercore_fills", 100, ".env", 200,
+                          tape.filter, records, "dataset", case_sensitive=frozenset({"coins"}))
+        return coverage_check([tape], {tape.source: loaded}, intervals)
+
+    assert check(first, last).passed
+    assert "covers blocks 100-120" in check(first, last).detail
+    assert "covers blocks 180-200" in check(first, last).detail
+    assert "100-200" not in check(first, last).detail
+    assert not check(first).passed
+    assert not check(first, {**last, "last": 199}).passed
+    assert not check(first, fills_evidence(180, 200, [coin])).passed
+    assert not check(first, {**last, "verified": False}).passed
+    last["config"]["filter"]["coins"] = [coin.lower()]
+    assert not check(first, last).passed
+
+
 def test_case_sensitive_names_cover_only_their_exact_spelling_while_addresses_ignore_case():
     read = Coverage("hypercore", "fills", "raw.hypercore_fills", 100, ".env", 180,
                     {"users": [WALLET], "coins": ["ZEC"]}, (fills_evidence(100, 180, ["ZEC"]),), "dataset",
@@ -476,6 +507,17 @@ def test_a_key_the_source_no_longer_reads_is_not_asked_for():
     assert read.gaps((100, 180), {"tokens": [USDC]}) == []
 
 
+def matching_scopes(entry, wanted):
+    """A bounded scope can load every user even when the standing run follows one user."""
+    for name in entry.scopes(REPO_ROOT):
+        folder = entry.folder(REPO_ROOT) / "scopes" / name
+        if coverage.address_filter(REPO_ROOT, folder) != wanted:
+            continue
+        bounds = source_env_values(folder / ".env.example")
+        if "START_BLOCK" in bounds and "END_BLOCK" in bounds:
+            yield int(bounds["START_BLOCK"]), int(bounds["END_BLOCK"])
+
+
 def test_every_shipped_stream_input_names_each_key_its_source_restricts():
     from pipeline.cli.question import load_question
 
@@ -495,6 +537,11 @@ def test_every_shipped_stream_input_names_each_key_its_source_restricts():
             loaded_keys = coverage.address_filter(REPO_ROOT, entry.folder(REPO_ROOT), supported=supported)
             left_out = sorted(set(loaded_keys) - set(item.filter) - ({"wallets"} if item.all_wallets else set()))
             if left_out:
+                if set(left_out) <= set(contract.get("unrestricted", [])) and item.chain in question.blocks:
+                    scopes = list(matching_scopes(entry, item.filter))
+                    ranges = block_ranges(question.blocks[item.chain])
+                    if all(any(start <= first and end >= last for start, end in scopes) for first, last in ranges):
+                        continue
                 problems.append(f"{question.slug}: {item.source} leaves out {', '.join(left_out)}")
     assert problems == []
 

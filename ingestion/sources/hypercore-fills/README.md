@@ -11,6 +11,7 @@ A stream source that loads every HyperCore fill of the users and coins listed in
 - `src/index.ts`: runs `source` through `runSource`.
 - `addresses.json`: `users`, a list of addresses, and `coins`, a list of coin names. Each key is optional, but at least one must be present.
 - `.env.example` sets `PORTAL_URL` and `START_BLOCK`.
+- `SOURCE_SCOPE` selects a folder under `scopes/` with its own `addresses.json` and block bounds. Without it the source reads the standing settings.
 - `hyperliquidFillsPortalStream` takes a `PortalClient` as `portal` only through the workspace's pnpm patch to Pipes (`ingestion/pnpm-workspace.yaml`).
 
 ## Invariants
@@ -29,6 +30,26 @@ A stream source that loads every HyperCore fill of the users and coins listed in
 - Streams from Portal at `PORTAL_URL`, sending `PORTAL_API_KEY` when set.
 - `runSource` writes the records to `raw.hypercore_fills` (`id`, `data`, `_loaded_at`), records each configuration in `raw._source_configurations` and the blocks it loaded in `raw._coverage`, Pipes keeps the cursor in `raw._sync`, keyed by the raw table and its configuration generation (`ingestion/lib/src/warehouse/stream.ts:pipesTarget`), and the run goes in the run log, `ops.ingestion_runs`.
 - Pushes run metrics to `PUSHGATEWAY_URL` when set.
+
+## Weekend Brent
+
+The seven `weekend-brent*` scopes each load one weekend of `xyz:BRENTOIL` across all users. A run of `bj run hypercore` loads them after the standing filter. Each scope has its own cursor. To load only these ranges from the repo root, use the following commands with the warehouse set up.
+
+```sh
+(
+  set -e
+  for folder in ingestion/sources/hypercore-fills/scopes/weekend-brent*; do
+    SOURCE_SCOPE="${folder##*/}" pnpm -C ingestion --filter @ingestion/hypercore-fills ingest
+  done
+  bj run hypercore --select stg_hypercore__fills int_hypercore_fills hypercore_fills
+  bj answer weekend-brent --eval
+  bj answer weekend-brent
+)
+```
+
+The unsuffixed scope covers December 18–20, 2026. The others name the preceding six Fridays. For each scope take the last block before 22:00 UTC Friday and the first block at or after 23:00 UTC Sunday, inclusive. Check each boundary against the adjacent header in the [fills dataset](https://portal.sqd.dev/datasets/hyperliquid-fills). The answer filters again by fill time and excludes the Sunday endpoint. The extra Friday hour serves the early start check.
+
+The evaluation reads only the last minute before the Sunday close of the window. For a quick check on a fresh load, set `SOURCE_SCOPE=weekend-brent`, `START_BLOCK=1265185049` and `END_BLOCK=1265185900` for the single ingest command. Then build the models and run the evaluation. Run all seven scopes before using a full result. Check coverage for the exact coin with no user restriction.
 
 ## Verification
 
