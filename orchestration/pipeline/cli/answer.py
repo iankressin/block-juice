@@ -18,6 +18,7 @@ from dbt.cli.main import dbtRunner, dbtRunnerResult
 from dbt.version import __version__ as dbt_version
 
 from pipeline.analysis.reference import reference_check
+from pipeline.analysis.specification import ChainBlocks, block_ranges
 from pipeline.analysis.store import RunStore, answer_lock
 from pipeline.analysis.domain import Input, LastRun, Result, Check, jsonable, cell_text, headline
 from pipeline.cli import BadInput, coverage, require_env, utc_iso
@@ -106,7 +107,7 @@ def stream_inputs(
 def coverage_check(
     inputs: Iterable[SourceInput],
     coverages: dict[str, Coverage],
-    blocks: dict[str, tuple[int, int]],
+    blocks: dict[str, ChainBlocks],
     window_key: WindowKey = "window",
 ) -> Check:
     """Passed when each stream input's source has loaded every block of the window on its chain, for the
@@ -115,16 +116,22 @@ def coverage_check(
     for i in inputs:
         loaded = coverages[i.source]
         span = f"loaded {loaded.start_block}-{loaded.cursor}" if loaded.cursor is not None else "nothing loaded"
-        window = blocks.get(i.chain)
-        gaps = loaded.gaps(window, i.filter, all_wallets=i.all_wallets) if window else [
-            f"{window_key}.blocks has no blocks for {i.chain}"
-        ]
-        passed = passed and not gaps
-        details.append(
-            f"{i.source} ({span}): {', '.join(gaps)}"
-            if gaps
-            else f"{i.source} ({span}) covers blocks {window[0]}-{window[1]} and the filter"
-        )
+        blocks_for_chain = blocks.get(i.chain)
+        if not blocks_for_chain:
+            passed = False
+            details.append(f"{i.source} ({span}): {window_key}.blocks has no blocks for {i.chain}")
+            continue
+        if loaded.evidence is not None:
+            # The standing cursor can be empty even when a scope loaded the entire requested range.
+            span = "recorded loads"
+        for window in block_ranges(blocks_for_chain):
+            gaps = loaded.gaps(window, i.filter, all_wallets=i.all_wallets)
+            passed = passed and not gaps
+            details.append(
+                f"{i.source} ({span}): {', '.join(gaps)}"
+                if gaps
+                else f"{i.source} ({span}) covers blocks {window[0]}-{window[1]} and the filter"
+            )
     return Check("coverage", passed, "; ".join(details))
 
 
@@ -259,7 +266,7 @@ def dbt_error(result: dbtRunnerResult) -> str:
     return " ".join(message.split()) or "unknown error"
 
 
-def compile_analyses(project: Path, names: Sequence[str], blocks: dict[str, tuple[int, int]], parameters=None):
+def compile_analyses(project: Path, names: Sequence[str], blocks: dict[str, ChainBlocks], parameters=None):
     from pipeline.analysis.compiler import QueryCompiler
     return QueryCompiler(dbt, dbt_error).compile(project, names, blocks, parameters)
 

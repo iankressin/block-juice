@@ -3,6 +3,7 @@ import {
   logger,
   portalClient,
   readJson,
+  settingsFolder,
   type RawRecord,
   type StreamSource,
 } from "@ingestion/lib";
@@ -107,7 +108,7 @@ export const source: StreamSource<HypercoreFillsEnv> = {
   env,
   async stream(env) {
     // Read inside the run, not at import, so runSource reports a bad addresses.json.
-    const request = fillRequest(readJson("addresses.json"));
+    const request = fillRequest(readJson(`${settingsFolder()}/addresses.json`));
     const portal = portalClient(env.PORTAL_URL, env.PORTAL_API_KEY);
     const range = { from: env.START_BLOCK, to: Math.min(env.END_BLOCK ?? Infinity, await finalizedHead(portal)) };
     const query = hyperliquidFillsQuery()

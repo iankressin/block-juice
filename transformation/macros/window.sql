@@ -4,7 +4,9 @@
     blocks. -#}
 {%- macro window_bound(chain, index) -%}
 {%- set blocks = var('window', {}).get(chain) -%}
-{%- if blocks -%}
+{%- if blocks and blocks[0] is sequence -%}
+{{ exceptions.raise_compiler_error('Use in_window for separate block ranges on ' ~ chain) }}
+{%- elif blocks -%}
 {{ blocks[index] | int }}
 {%- else -%}
 'no window for {{ chain }}: run bj answer'::bigint
@@ -16,5 +18,14 @@
 {%- macro window_end(chain) -%}{{ window_bound(chain, 1) }}{%- endmacro %}
 
 {%- macro in_window(column, chain) -%}
+{%- set blocks = var('window', {}).get(chain) -%}
+{%- if blocks and blocks[0] is sequence -%}
+(
+    {%- for first, last in blocks %}
+    {{ 'or ' if not loop.first }}{{ column }} between {{ first | int }} and {{ last | int }}
+    {%- endfor %}
+)
+{%- else -%}
 {{ column }} between {{ window_start(chain) }} and {{ window_end(chain) }}
+{%- endif -%}
 {%- endmacro %}

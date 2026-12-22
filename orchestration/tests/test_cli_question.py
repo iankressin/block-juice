@@ -84,6 +84,23 @@ def test_reads_a_block_range_for_each_chain(tmp_path):
     assert load_question(tmp_path, "q").blocks == {"ethereum": (26316189, 26340000), "base": (53350927, 53394126)}
 
 
+def test_disjoint_ranges_preserve_the_gap_and_the_eval_slice(tmp_path):
+    write_question(tmp_path, "q", """question: q
+window: {chain: hypercore, blocks: [[10, 20], [30, 40]]}
+eval_window: {chain: hypercore, blocks: [36, 40]}
+""")
+    assert load_question(tmp_path, "q").blocks == {"hypercore": ((10, 20), (30, 40))}
+    assert load_question(tmp_path, "q", "eval_window").blocks == {"hypercore": (36, 40)}
+
+
+@pytest.mark.parametrize("spans", ["[]", "[[10, 20], [20, 30]]", "[[30, 40], [10, 20]]",
+                                    "[[0, 1], [3, 2]]", "[[0, 1], 3]", "[[false, 2], [5, 8]]"])
+def test_disjoint_ranges_must_be_ordered_and_cannot_overlap(tmp_path, spans):
+    write_question(tmp_path, "q", f"question: q\nwindow: {{chain: hypercore, blocks: {spans}}}\n")
+    with pytest.raises(BadInput, match="window.blocks"):
+        load_question(tmp_path, "q")
+
+
 def test_one_block_range_needs_the_chain_it_is_on(tmp_path):
     write_question(tmp_path, "q", "question: q\nwindow: {blocks: [100, 200]}\n")
     with pytest.raises(BadInput, match=re.escape("'window.blocks' as [from, to] needs 'window.chain'")):

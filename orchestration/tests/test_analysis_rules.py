@@ -2,9 +2,14 @@
 both: their analyses shipped without question.yaml, and wrote the eval window's blocks into the SQL."""
 
 import re
+import sqlite3
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 import yaml
+from jinja2 import Environment
 
 ROOT = Path(__file__).resolve().parents[2]
 SQL_COMMENT = re.compile(r"--[^\n]*|\{#.*?#\}", re.DOTALL)
@@ -26,7 +31,7 @@ def window_blocks(window) -> set[int]:
         return set()
     blocks = window.get("blocks")
     bounds = blocks.values() if isinstance(blocks, dict) else [blocks] if blocks else []
-    return {int(block) for pair in bounds for block in pair}
+    return {block for spans in bounds for pair in (spans if isinstance(spans[0], list) else [spans]) for block in pair}
 
 
 def analyses_writing_their_window(root: Path) -> list[str]:
@@ -54,6 +59,31 @@ def test_every_reference_has_its_rows_and_an_eval_window():
 
 def test_no_analysis_writes_its_window_blocks():
     assert analyses_writing_their_window(ROOT) == []
+
+
+def test_disjoint_windows_keep_both_endpoints_and_skip_the_gap():
+    macros = (ROOT / "transformation/macros/window.sql").read_text()
+    template = Environment().from_string(macros + """
+        with v(n) as (values (9), (10), (11), (12), (14), (17), (21), (22))
+        select n from v where {{ in_window('n', 'test') }} and n <> 11 order by n
+    """)
+    sql = template.render(var=lambda name, default: {"test": [[10, 12], [17, 21]]})
+    with closing(sqlite3.connect(":memory:")) as database:
+        assert database.execute(sql).fetchall() == [(10,), (12,), (17,), (21,)]
+    assert window_blocks({"blocks": [[10, 12], [17, 21]]}) == {10, 12, 17, 21}
+
+
+def test_single_bounds_reject_separate_periods():
+    def fail(message):
+        raise ValueError(message)
+
+    macros = (ROOT / "transformation/macros/window.sql").read_text()
+    for name, bound in (("window_start", 10), ("window_end", 21)):
+        template = Environment().from_string(macros + "{{ " + name + "('test') }}")
+        assert template.render(var=lambda name, default: {"test": [10, 21]}).strip() == str(bound)
+        with pytest.raises(ValueError, match="Use in_window"):
+            template.render(var=lambda name, default: {"test": [[10, 12], [17, 21]]},
+                            exceptions=SimpleNamespace(raise_compiler_error=fail))
 
 
 def make_question(root: Path, slug: str, window: dict, analyses: dict[str, str], eval_window: dict | None = None):

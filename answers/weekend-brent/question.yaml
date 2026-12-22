@@ -1,0 +1,91 @@
+question: What share of Hyperliquid's weekend Brent volume traded in three minutes, and how much survives removing the busiest takers?
+asked: 2026-12-22
+definitions:
+  weekend: Friday 23:00 through Sunday 23:00 UTC, end excluded. Each range also covers the preceding hour and one guard block on each side.
+  volume: Contract units traded once per execution. One unit tracks the price of a barrel. Quote value is price times size.
+  execution: Two equal-size, equal-price fills with opposite sides at the same time for one coin, block and trade ID. Only the taker counts.
+  taker: The account on the crossed fill. One account may serve many people, and a person may trade through several accounts.
+  order: One taker account and order ID within the market. Multiple matches may fill one order.
+  peaks: The three largest UTC buckets per weekend, with earlier buckets first on ties. Takers tie-break by ascending address.
+  exclusions: Rank takers on the original peaks or the whole weekend. Remove their taker trades everywhere. Keep the original buckets or rank the rest again.
+  comparisons: Three ordinary weekends are controls. Keep two roll weekends and the Thanksgiving weekend separate.
+  prices: Traded prices and size-weighted means. Empty buckets have zero volume and no price. All timestamps are UTC.
+  reports: Public posting times, which may follow earlier reports. Skip the publication minute. Compare six five-minute bars on each side at the same UTC clocks across weekends.
+  move_bps: Price change against the preceding half-hour VWAP in basis points. Require trades in each of the six preceding bars. Leave missing prices blank.
+  evaluation: The last minute alone checks the tape against an exchange candle. Its share describes only that slice.
+alternatives:
+  - Compare one, five and fifteen minute buckets by units, quote value and execution count.
+  - Start Friday at 22:00 UTC or stop at 22:45 UTC on Sunday. Recompute each ranking within that cutoff.
+  - Omitting observed trades cannot predict how other traders would have responded.
+window:
+  chain: hypercore
+  blocks:
+    - [1211757077, 1214252878]  # 2026-11-06
+    - [1220234765, 1222704714]  # 2026-11-13
+    - [1228702751, 1231156995]  # 2026-11-20
+    - [1237155598, 1239642588]  # 2026-11-27
+    - [1245689318, 1248184126]  # 2026-12-04
+    - [1254221046, 1256681657]  # 2026-12-11
+    - [1262720113, 1265185901]  # 2026-12-18
+eval_window:
+  chain: hypercore
+  blocks: [1265185049, 1265185900]
+inputs:
+  - name: tape
+    strategy: history
+    source: hypercore.fills
+    filter: {coins: ["xyz:BRENTOIL"]}
+marts: [hypercore_fills]
+freshness: {require_model_build: true}
+parameters:
+  weekends:
+    type: array
+    items:
+      type: object
+      properties:
+        friday: {type: date, required: true}
+        kind: {type: string, enum: [control, holiday, roll, event], required: true}
+    default:
+      - {friday: 2026-11-06, kind: roll}
+      - {friday: 2026-11-13, kind: control}
+      - {friday: 2026-11-20, kind: control}
+      - {friday: 2026-11-27, kind: holiday}
+      - {friday: 2026-12-04, kind: control}
+      - {friday: 2026-12-11, kind: roll}
+      - {friday: 2026-12-18, kind: event}
+  last_minute_only: {type: boolean, default: false}
+  report_times:
+    type: array
+    items: {type: string}
+    default:
+      - '2026-12-20 15:32:52'  # https://t.me/IRAQ2TV/63575
+      - '2026-12-20 16:13:52'  # https://huria.news/?p=232451
+      - '2026-12-20 19:43:36'  # https://t.me/alsyasehnews/193082
+eval_values: {last_minute_only: true}
+analyses: [headline, minute, peaks, accounts, sensitivity, reconciliation, five_minute, report_windows]
+expected_columns:
+  headline: [peak_size_pct]
+  minute: [weekend, kind, minute_utc, size, executions, buy_size, sell_size, takers, open, high, low, close, vwap, quote_value]
+  peaks: [weekend, minute_utc, minute_rank, peak_rank, weekend_rank, size, buy_size, sell_size, orders, executions, blocks, minute_pct]
+  accounts: [weekend, weekend_rank, peak_rank, size, peak_size, executions, peak_executions, orders, peak_orders]
+  sensitivity: [weekend, kind, bucket_minutes, cutoff, metric, ranking_basis, omit_n, method, peak_amount, total_amount, peak_pct, bucket_1_utc, amount_1, bucket_2_utc, amount_2, bucket_3_utc, amount_3]
+  reconciliation: [weekend, minute_utc, fill_rows, invalid_pairs, half_size, taker_size, executions]
+  five_minute: [weekend, kind, bar_utc, omit_n, size, executions, takers, vwap, prior_30m_vwap, prior_bars, control_size, control_takers]
+  report_windows: [report_utc, omit_n, bar_utc, size, executions, active_minutes, takers, vwap, prior_bars, prior_30m_vwap, move_bps, control_size, control_takers]
+grain:
+  minute: [weekend, minute_utc]
+  peaks: [weekend, minute_utc, peak_rank]
+  accounts: [weekend, weekend_rank]
+  sensitivity: [weekend, bucket_minutes, cutoff, metric, ranking_basis, omit_n, method]
+  reconciliation: [weekend, minute_utc]
+  five_minute: [weekend, bar_utc, omit_n]
+  report_windows: [report_utc, omit_n, bar_utc]
+reference:
+  analysis: minute
+  key: [weekend, minute_utc]
+  value: size
+  tolerance: {kind: absolute, value: 0}
+  oracle: >-
+    Hyperliquid POST https://api.hyperliquid.xyz/info candleSnapshot, xyz:BRENTOIL,
+    interval 1m, startTime 1797807540000, endTime 1797807599999, retrieved 2026-12-22.
+    Volume v was 9112.38 contract units across n = 229 executions.
