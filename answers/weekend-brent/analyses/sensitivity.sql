@@ -24,13 +24,17 @@ amounts as (
     where bucket >= first_minute and bucket < past_last
         {% if var('last_minute_only', false) %}and cutoff = 'main'{% endif %}
 ),
-original as (
-    select weekend, bucket_minutes, cutoff, metric, bucket,
-        row_number() over (
-            partition by weekend, bucket_minutes, cutoff, metric order by sum(amount) desc, bucket
-        ) as original_rank
+by_bucket as (
+    select *, sum(amount) over (partition by weekend, bucket_minutes, cutoff, metric, bucket) as total
     from amounts
-    group by weekend, bucket_minutes, cutoff, metric, bucket
+),
+original as (
+    -- All takers in one bucket share its rank. Carry that rank into the exclusions.
+    select *,
+        dense_rank() over (
+            partition by weekend, bucket_minutes, cutoff, metric order by total desc, bucket
+        ) as original_rank
+    from by_bucket
 ),
 ranked as (
     select weekend, bucket_minutes, cutoff, metric, taker,
@@ -39,19 +43,19 @@ ranked as (
         case when min(original_rank) <= 3 then
             row_number() over (w order by sum(amount) filter (where original_rank <= 3) desc nulls last, taker)
         end as peak_rank
-    from amounts join original using (weekend, bucket_minutes, cutoff, metric, bucket)
+    from original
     group by weekend, bucket_minutes, cutoff, metric, taker
     window w as (partition by weekend, bucket_minutes, cutoff, metric)
 ),
 residuals as (
-    select weekend, bucket_minutes, cutoff, metric, bucket,
-        sum(amount) as total,
+    select weekend, bucket_minutes, cutoff, metric, bucket, original_rank,
+        max(total) as total,
         sum(amount) filter (where peak_rank is null or peak_rank > 1) as peak_one,
         sum(amount) filter (where peak_rank is null or peak_rank > 5) as peak_five,
         sum(amount) filter (where weekend_rank > 1) as weekend_one,
         sum(amount) filter (where weekend_rank > 5) as weekend_five
-    from amounts join ranked using (weekend, bucket_minutes, cutoff, metric, taker)
-    group by weekend, bucket_minutes, cutoff, metric, bucket
+    from original join ranked using (weekend, bucket_minutes, cutoff, metric, taker)
+    group by weekend, bucket_minutes, cutoff, metric, bucket, original_rank
 ),
 reranked as (
     select weekend, bucket_minutes, cutoff, metric, ranking_basis, omit_n, bucket,
@@ -60,7 +64,7 @@ reranked as (
             partition by weekend, bucket_minutes, cutoff, metric, ranking_basis, omit_n
             order by coalesce(remaining, 0) desc, bucket
         ) as new_rank
-    from residuals join original using (weekend, bucket_minutes, cutoff, metric, bucket)
+    from residuals
     cross join lateral (values
         ('none', 0, total),
         ('peaks', 1, peak_one), ('peaks', 5, peak_five),
