@@ -9,7 +9,7 @@ reports(report_utc) as (
     {% endfor %}
 ),
 anchors as (
-    select report_utc, date_trunc('minute', report_utc) - weekend::timestamp as elapsed
+    select distinct report_utc, date_trunc('minute', report_utc) - weekend::timestamp as elapsed
     from reports join weekends on kind = 'event'
         and report_utc >= starts_at + interval '30 minutes'
         and date_trunc('minute', report_utc) + interval '31 minutes' <= ends_at

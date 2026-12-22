@@ -61,10 +61,12 @@ def trade(db, block, minute, size, user="a", *, price=80, side="B", order=None, 
                     taker, size, price, size * price))
 
 
-def query(db, name, *, evaluation=False):
+def query(db, name, *, evaluation=False, report_times=None):
     question = load_question(ROOT, ANSWER.name, "eval_window" if evaluation else "window")
     settings = {**question.parameters, "inputs": input_filters(question),
                 "window": {"hypercore": [160, 169] if evaluation else [[100, 129], [150, 199]]}}
+    if report_times is not None:
+        settings["report_times"] = report_times
     paths = [ROOT / "transformation/macros/window.sql", ROOT / "transformation/macros/inputs.sql",
              *sorted((ANSWER / "macros").glob("*.sql")), ANSWER / f"analyses/{name}.sql"]
     template = Environment().from_string("\n".join(path.read_text() for path in paths))
@@ -188,6 +190,15 @@ def test_five_minute_baseline_and_matched_controls_do_not_carry_prices_over_gaps
     assert (series[6]["prior_bars"], series[6]["control_size"], series[6]["control_takers"]) == (6, 7, 1)
     assert series[7]["vwap"] is None and series[8]["prior_bars"] == 5
     assert series[8]["prior_30m_vwap"] is None
+
+
+def test_repeated_report_time_counts_each_trade_once(db):
+    posted = "2026-12-20 15:32:52"
+    trade(db, 105, 40 * 60 + 33, 7)
+    rows = query(db, "report_windows", report_times=[posted, posted])
+    assert len(rows) == 12
+    assert sum(r["size"] for r in rows) == 7
+    assert sum(r["executions"] for r in rows) == 1
 
 
 def test_report_windows_skip_publication_minute_and_compare_the_same_clock(db):
